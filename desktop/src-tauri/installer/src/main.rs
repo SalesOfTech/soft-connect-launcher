@@ -67,6 +67,7 @@ fn document(mode: Mode, language: &str) -> String {
         ),
     };
     include_str!("../prompt.html")
+        .replace("\r\n", "\n")
         .replace("__LANG__", locale)
         .replace("__TITLE__", title)
         .replace("__DESCRIPTION__", description)

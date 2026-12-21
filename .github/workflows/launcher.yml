@@ -121,6 +121,11 @@ jobs:
           if ($LASTEXITCODE) { throw 'Tauri installation failed' }
           Pop-Location
           node "$env:RUNNER_TEMP/desktop-cli/node_modules/@tauri-apps/cli/tauri.js" icon branding/logo.png -o src-tauri/icons
+      - name: Test the Windows setup window before compiling the application
+        if: runner.os == 'Windows'
+        run: |
+          $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
+          & ./src-tauri/installer/build.ps1 -Target $env:TARGET
       - name: Test the locked native application
         env:
           BUILD_MODE: ${{ inputs.mode }}
@@ -140,7 +145,6 @@ jobs:
         run: |
           $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
           $env:CONNECT_UPDATER_PUBLIC_KEY = (Get-Content -Raw -LiteralPath src-tauri/updater.pub).Trim()
-          if ($IsWindows) { & ./src-tauri/installer/build.ps1 -Target $env:TARGET }
           $config = @{
             bundle = @{ createUpdaterArtifacts = $false }
           }

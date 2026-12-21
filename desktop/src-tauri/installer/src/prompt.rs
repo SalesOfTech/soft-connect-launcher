@@ -9,7 +9,7 @@ use windows::Win32::{
         LibraryLoader::GetModuleHandleW,
         Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     },
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Shell::SHCreateMemStream, WindowsAndMessaging::*},
 };
 
 const NEXT: i32 = 10;
@@ -17,6 +17,39 @@ const CANCEL: i32 = 11;
 const MISSING: i32 = 20;
 const FALLBACK: i32 = 21;
 const STARTUP: usize = 1;
+const DOCUMENT: &str = "https://setup.invalid/prompt.html";
+
+// Only the self-test reports which step failed. No HRESULTs, URLs, paths,
+// user profile details or environment values are written to the logs.
+#[derive(Clone, Copy)]
+#[repr(i32)]
+enum Stage {
+    Environment = 30,
+    Profile = 31,
+    Com = 32,
+    Runtime = 33,
+    Window = 34,
+    Timer = 35,
+    Browser = 36,
+    Controller = 37,
+    Settings = 38,
+    Handlers = 39,
+    Navigate = 40,
+    Resource = 41,
+    Load = 42,
+    Ready = 43,
+    Source = 44,
+    Message = 45,
+    Renderer = 46,
+    UnexpectedNavigation = 47,
+    NavigationFailed = 48,
+}
+
+// This one-shot helper owns one STA. WM_TIMER and all WebView2 callbacks
+// run on it, so a timeout identifies the outstanding asynchronous step.
+thread_local! {
+    static STEP: Cell<Stage> = const { Cell::new(Stage::Environment) };
+}
 
 extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // All events run on this one STA. Close never counts as consent.
@@ -70,10 +103,12 @@ unsafe fn create_window() -> Result<HWND> {
 
 unsafe fn attach(
     hwnd: HWND,
+    environment: &ICoreWebView2Environment,
     controller: &ICoreWebView2Controller,
     content: &str,
     check: bool,
 ) -> Result<()> {
+    STEP.set(Stage::Settings);
     let mut bounds = RECT::default();
     GetClientRect(hwnd, &mut bounds)?;
     controller.SetBounds(bounds)?;
@@ -83,6 +118,7 @@ unsafe fn attach(
         .SetAllowExternalDrop(false)?;
     let web = controller.CoreWebView2()?;
     let settings = web.Settings()?;
+    settings.SetIsWebMessageEnabled(true)?;
     settings.SetAreDefaultContextMenusEnabled(false)?;
     settings.SetAreDefaultScriptDialogsEnabled(false)?;
     settings.SetAreDevToolsEnabled(false)?;
@@ -98,9 +134,43 @@ unsafe fn attach(
         .cast::<ICoreWebView2Settings3>()?
         .SetAreBrowserAcceleratorKeysEnabled(false)?;
 
-    // NavigateToString uses about:blank. No subsequent navigation, new windows,
-    // command bridge or access to the profile of the installed app is allowed.
+    // Serve one in-memory document from a reserved, non-resolving origin.
+    // No ambiguous about:blank identity or mutable HTML file on disk.
+    STEP.set(Stage::Handlers);
     let mut token = 0;
+    let stream = SHCreateMemStream(Some(content.as_bytes()))
+        .ok_or_else(windows::core::Error::from_thread)?;
+    let document = environment.CreateWebResourceResponse(
+        &stream,
+        200,
+        w!("OK"),
+        w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff"),
+    )?;
+    let denied = environment.CreateWebResourceResponse(
+        None,
+        403,
+        w!("Forbidden"),
+        w!("Cache-Control: no-store"),
+    )?;
+    let served = Rc::new(Cell::new(false));
+    let delivered = served.clone();
+    web.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+    web.add_WebResourceRequested(
+        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            // Deny by default, including any requests for a favicon.
+            args.SetResponse(&denied)?;
+            let mut uri = PWSTR::null();
+            args.Request()?.Uri(&mut uri)?;
+            if !delivered.get() && CoTaskMemPWSTR::from(uri).to_string() == DOCUMENT {
+                args.SetResponse(&document)?;
+                delivered.set(true);
+                STEP.set(Stage::Load);
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
     let first = Cell::new(true);
     web.add_NavigationStarting(
         &NavigationStartingEventHandler::create(Box::new(move |_, args| {
@@ -108,8 +178,30 @@ unsafe fn attach(
                 let mut uri = PWSTR::null();
                 let allowed = first.replace(false)
                     && args.Uri(&mut uri).is_ok()
-                    && CoTaskMemPWSTR::from(uri).to_string() == "about:blank";
+                    && CoTaskMemPWSTR::from(uri).to_string() == DOCUMENT;
                 args.SetCancel(!allowed)?;
+                if allowed {
+                    STEP.set(Stage::Resource);
+                } else {
+                    STEP.set(Stage::UnexpectedNavigation);
+                    PostQuitMessage(FALLBACK);
+                }
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+    web.add_NavigationCompleted(
+        &NavigationCompletedEventHandler::create(Box::new(|_, args| {
+            let mut ok = windows::core::BOOL::default();
+            if let Some(args) = args {
+                args.IsSuccess(&mut ok)?;
+            }
+            if ok.as_bool() {
+                STEP.set(Stage::Ready);
+            } else {
+                STEP.set(Stage::NavigationFailed);
+                PostQuitMessage(FALLBACK);
             }
             Ok(())
         })),
@@ -126,6 +218,7 @@ unsafe fn attach(
     )?;
     web.add_ProcessFailed(
         &ProcessFailedEventHandler::create(Box::new(|_, _| {
+            STEP.set(Stage::Renderer);
             PostQuitMessage(FALLBACK);
             Ok(())
         })),
@@ -135,11 +228,14 @@ unsafe fn attach(
     web.add_WebMessageReceived(
         &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
+            STEP.set(Stage::Source);
             let mut source = PWSTR::null();
             args.Source(&mut source)?;
-            if CoTaskMemPWSTR::from(source).to_string() != "about:blank" {
+            if CoTaskMemPWSTR::from(source).to_string() != DOCUMENT || !served.get() {
+                PostQuitMessage(FALLBACK);
                 return Ok(());
             }
+            STEP.set(Stage::Message);
             let mut message = PWSTR::null();
             args.TryGetWebMessageAsString(&mut message)?;
             match CoTaskMemPWSTR::from(message).to_string().as_str() {
@@ -162,10 +258,12 @@ unsafe fn attach(
         })),
         &mut token,
     )?;
-    web.NavigateToString(&HSTRING::from(content))
+    STEP.set(Stage::Navigate);
+    web.Navigate(&HSTRING::from(DOCUMENT))
 }
 
 unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Result<i32> {
+    STEP.set(Stage::Timer);
     if SetTimer(Some(hwnd), STARTUP, 9000, None) == 0 {
         return Ok(FALLBACK);
     }
@@ -177,13 +275,15 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Resul
                 PostQuitMessage(FALLBACK);
                 return Ok(());
             };
+            STEP.set(Stage::Controller);
+            let environment = env.clone();
             let created = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                 move |status, ctrl| {
                     let Some(ctrl) = ctrl.filter(|_| status.is_ok()) else {
                         PostQuitMessage(FALLBACK);
                         return Ok(());
                     };
-                    if attach(hwnd, &ctrl, &content, check).is_err() {
+                    if attach(hwnd, &environment, &ctrl, &content, check).is_err() {
                         PostQuitMessage(FALLBACK);
                     }
                     *keeper.borrow_mut() = Some(ctrl);
@@ -195,6 +295,7 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Resul
             }
             Ok(())
         }));
+    STEP.set(Stage::Browser);
     CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), data, None, &completed)?;
     let mut msg = MSG::default();
     let result = loop {
@@ -225,6 +326,15 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Resul
 }
 
 pub fn show(content: String, check: bool) -> i32 {
+    let code = start(content, check);
+    if check && code == FALLBACK {
+        STEP.get() as i32
+    } else {
+        code
+    }
+}
+
+fn start(content: String, check: bool) -> i32 {
     // Never allow environment overrides to select another executable or profile.
     if std::env::vars_os().any(|(key, _)| {
         key.to_string_lossy()
@@ -233,6 +343,7 @@ pub fn show(content: String, check: bool) -> i32 {
     }) {
         return FALLBACK;
     }
+    STEP.set(Stage::Profile);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -244,10 +355,12 @@ pub fn show(content: String, check: bool) -> i32 {
     // SAFETY: this program owns its only window, STA, message loop and profile.
     // The setup process and the installed Connect client never share handles.
     let code = unsafe {
+        STEP.set(Stage::Com);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
             FALLBACK
         } else {
+            STEP.set(Stage::Runtime);
             let mut version = PWSTR::null();
             let result =
                 match GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) {
@@ -255,6 +368,7 @@ pub fn show(content: String, check: bool) -> i32 {
                     Err(_) => FALLBACK,
                     Ok(()) => {
                         drop(CoTaskMemPWSTR::from(version));
+                        STEP.set(Stage::Window);
                         match create_window() {
                             Ok(hwnd) => {
                                 let code =
