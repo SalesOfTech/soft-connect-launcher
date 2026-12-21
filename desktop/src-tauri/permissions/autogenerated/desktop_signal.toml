@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-signal"
+description = "Enables the desktop_signal command without any pre-configured scope."
+commands.allow = ["desktop_signal"]
+
+[[permission]]
+identifier = "deny-desktop-signal"
+description = "Denies the desktop_signal command without any pre-configured scope."
+commands.deny = ["desktop_signal"]

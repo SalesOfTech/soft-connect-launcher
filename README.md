@@ -1,0 +1,27 @@
+# SOFT.Connect Launcher
+
+The Windows and macOS shell loads the hosted SOFT.Connect interface in a system WebView. A SOFT.Connect staff account is required to use the service. This repository contains the native shell, local setup and offline documents, branding, and tests.
+
+## What the shell does
+
+- Hosts a custom window frame, Windows Jump List, macOS Dock menu and native full screen. On a Mac use the green button or Control + Command + F.
+- Integrates notifications, incoming calls, launch at sign-in, and optional pointer overlays while presenting.
+- Exposes the shell version and platform to approved Connect origins. Web features can check individual methods before enabling controls.
+- Checks update packages against the embedded verification key and the signed version. Only install updates distributed through Connect. Workflow artifacts are untrusted build outputs.
+
+## Development
+
+Use the Rust and Node versions pinned in [the workflow](.github/workflows/launcher.yml) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform. On macOS or Windows, run these commands from the desktop directory.
+
+```sh
+node --test tests/bridge.test.mjs
+npx --yes @tauri-apps/cli@2.13.1 icon branding/logo.png -o src-tauri/icons
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/installer/Cargo.toml
+```
+
+The manual build workflow supports separate platform targets. Packaging requires the reviewed revision of main. It has read-only repository permissions and no release signing credentials.
+
+## Trust boundary
+
+The native interface accepts specific operations from the main window on approved HTTPS origins. The client version is compatibility metadata. Authorization remains with the service. Please keep personal data, credentials, and session information out of public issues and logs.

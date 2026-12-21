@@ -1,0 +1,196 @@
+name: SOFT.Connect Launcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Test only or prepare packages for offline signing
+        required: true
+        default: ci
+        type: choice
+        options: [ci, package]
+      platform:
+        description: Native targets to build
+        required: true
+        default: all
+        type: choice
+        options: [all, windows, macos, macos-arm64, macos-intel]
+      sha:
+        description: Full current main commit SHA (required for package)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+# No publisher, signing environment, or private credentials. A packaging run
+# creates one-day artifacts only. Updater signatures are made offline.
+env:
+  TAURI_CLI_VERSION: '2.13.1'
+  RUST_VERSION: '1.100.1'
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Require this launcher repository and the selected workflow revision
+        env:
+          ALLOWED: ${{ github.repository == 'SalesOfTech/soft-connect-launcher' && !github.event.repository.private && !github.event.repository.fork && github.sha == github.workflow_sha }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          test "$ALLOWED" = true
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$MODE" == ci || "$MODE" == package ]]
+      - &check-main
+        name: Require the reviewed SHA to still be the tip of main
+        if: inputs.mode == 'package'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.sha }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$EXPECTED"
+      - name: Select native targets before allocating runners
+        id: targets
+        env:
+          PLATFORM: ${{ inputs.platform || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          platforms = {
+              'windows': ('windows-2025', 'x86_64-pc-windows-msvc'),
+              'macos-arm64': ('macos-15', 'aarch64-apple-darwin'),
+              'macos-intel': ('macos-15-intel', 'x86_64-apple-darwin'),
+          }
+          selected = os.environ['PLATFORM']
+          include = [dict(runner=runner, target=target) for name, (runner, target) in platforms.items()
+                     if selected in ('all', name) or (selected == 'macos' and name.startswith('macos-'))]
+          if not include:
+              raise SystemExit('Invalid desktop target')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('matrix=' + json.dumps(dict(include=include)), file=output)
+          PY
+
+  build:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.source.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Validate the public updater key before packaging
+        if: inputs.mode == 'package'
+        run: |
+          try {
+            $value = (Get-Content -Raw -LiteralPath src-tauri/updater.pub).Trim()
+            $lines = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($value)).Trim().Split([char]10)
+            $key = [Convert]::FromBase64String($lines[1].Trim())
+            if ($value.Length -gt 4096 -or $value -notmatch '^[A-Za-z0-9+/]+={0,2}$' -or
+                $lines.Count -ne 2 -or !$lines[0].StartsWith('untrusted comment: ') -or
+                $key.Length -ne 42 -or $key[0] -ne 69 -or $key[1] -ne 100) {
+              throw 'Invalid key'
+            }
+          } catch { throw 'A valid Tauri updater.pub is required for packaging' }
+      - name: Install pinned tools and generate native icons from the Connect logo
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          Push-Location -LiteralPath $env:RUNNER_TEMP
+          npm install --prefix desktop-cli --no-save --ignore-scripts --no-audit --no-fund "@tauri-apps/cli@$env:TAURI_CLI_VERSION"
+          if ($LASTEXITCODE) { throw 'Tauri installation failed' }
+          Pop-Location
+          node "$env:RUNNER_TEMP/desktop-cli/node_modules/@tauri-apps/cli/tauri.js" icon branding/logo.png -o src-tauri/icons
+      - name: Test the locked native application
+        env:
+          BUILD_MODE: ${{ inputs.mode }}
+        run: |
+          $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
+          $cargoProfile = if ($env:BUILD_MODE -eq 'package') { 'release' } else { 'dev' }
+          node --test tests/bridge.test.mjs
+          if ($LASTEXITCODE) { throw 'Desktop bridge tests failed' }
+          cargo test --locked --profile $cargoProfile --target $env:TARGET --manifest-path src-tauri/Cargo.toml
+      - name: Unsigned debug build only
+        if: inputs.mode == 'ci'
+        run: |
+          $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
+          node "$env:RUNNER_TEMP/desktop-cli/node_modules/@tauri-apps/cli/tauri.js" build --ci --target $env:TARGET --debug --no-sign --no-bundle -- --locked
+      - name: Package the desktop application without updater signatures
+        if: inputs.mode == 'package'
+        run: |
+          $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
+          $env:CONNECT_UPDATER_PUBLIC_KEY = (Get-Content -Raw -LiteralPath src-tauri/updater.pub).Trim()
+          if ($IsWindows) { & ./src-tauri/installer/build.ps1 -Target $env:TARGET }
+          $config = @{
+            bundle = @{ createUpdaterArtifacts = $false }
+          }
+          $options = @('--bundles', 'nsis', '--no-sign')
+          if ($IsMacOS) {
+            $config.bundle.macOS = @{ signingIdentity = '-' }
+            $options = @('--bundles', 'app,dmg')
+          }
+          $path = "$env:RUNNER_TEMP/package.json"
+          $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $path -Encoding utf8NoBOM
+          node "$env:RUNNER_TEMP/desktop-cli/node_modules/@tauri-apps/cli/tauri.js" build --ci --target $env:TARGET --config $path @options -- --locked
+      - name: Verify ad hoc signing and package the macOS update with symlinks intact
+        if: inputs.mode == 'package' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd "src-tauri/target/$TARGET/release/bundle"
+          apps=(macos/*.app)
+          images=(dmg/*.dmg)
+          test "${#apps[@]}" = 1
+          test -d "${apps[0]}"
+          test "${#images[@]}" = 1
+          test -s "${images[0]}"
+          codesign --verify --deep --strict "${apps[0]}"
+          codesign -dv --verbose=4 "${apps[0]}" 2>&1 | grep -Fx 'Signature=adhoc'
+          hdiutil verify "${images[0]}" >/dev/null
+          mkdir "$RUNNER_TEMP/packages"
+          cp "${images[0]}" "$RUNNER_TEMP/packages/soft-connect-$TARGET.dmg"
+          archive="$RUNNER_TEMP/packages/soft-connect-$TARGET.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C macos "$(basename "${apps[0]}")"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/unpacked"
+          codesign --verify --deep --strict "$RUNNER_TEMP/unpacked/"*.app
+      - name: Check that the Windows installer is unsigned
+        if: inputs.mode == 'package' && runner.os == 'Windows'
+        run: |
+          $files = @(Get-ChildItem "src-tauri/target/$env:TARGET/release/bundle/nsis/*-setup.exe" -File)
+          if ($files.Count -ne 1 -or !$files[0].Length) { throw 'Expected one NSIS installer' }
+          if ((Get-AuthenticodeSignature -LiteralPath $files[0].FullName).Status -ne 'NotSigned') {
+            throw 'Unexpected installer signature'
+          }
+          $null = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/packages"
+          Copy-Item -LiteralPath $files[0].FullName -Destination "$env:RUNNER_TEMP/packages/soft-connect-$env:TARGET-setup.exe"
+      - *check-main
+      - name: Keep only packages for one day
+        if: inputs.mode == 'package'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: connect-desktop-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/packages/*
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: false
+          compression-level: 0

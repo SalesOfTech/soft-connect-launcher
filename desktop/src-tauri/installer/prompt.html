@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="__LANG__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-/3/V3AdBw6k/c2SuXbJT+fYfRkHgcgl9V+pY5Qzm7sg='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>SOFT.Connect</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color-scheme: dark;
+      background: #202123;
+      color: #f5f7fb;
+      font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+      user-select: none;
+    }
+    header {
+      display: flex;
+      justify-content: flex-end;
+      -webkit-app-region: drag;
+      app-region: drag;
+    }
+    button {
+      appearance: none;
+      padding: 0;
+      border: none;
+      font: inherit;
+      color: #d7dce5;
+      background: transparent;
+      cursor: pointer;
+      outline-offset: -3px;
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
+    }
+    header button { width: 44px; height: 36px; display: grid; place-items: center; }
+    button:hover { color: white; background: #3a3b3e; }
+    #cancel:hover { background: #bf2834; }
+    button:active { filter: brightness(.86); }
+    button:focus-visible { outline: 2px solid currentColor; }
+    main {
+      min-height: calc(100vh - 36px);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      padding: 16px 7% 22px;
+    }
+    h1 { font-size: 21px; line-height: 1.3; font-weight: 400; margin: 0; }
+    p { margin: 8px 0 0; color: #b6bdc9; font-size: 13px; text-wrap: balance; }
+    .track {
+      width: 100%;
+      height: 6px;
+      border-radius: 3px;
+      background: #46494d;
+      margin: 28px 0 22px;
+      overflow: hidden;
+    }
+    .track::after {
+      content: '';
+      display: block;
+      width: 12.5%;
+      height: 100%;
+      border-radius: inherit;
+      background: #a4cafa;
+      transform: translateX(350%);
+      animation: waiting 2.1s ease-in-out infinite alternate;
+    }
+    @keyframes waiting { from { transform: translateX(0); } to { transform: translateX(700%); } }
+    #next {
+      margin-top: 16px;
+      min-height: 34px;
+      padding: 5px 22px;
+      color: #10233d;
+      font-weight: 600;
+      background: #a4cafa;
+      border-radius: 6px;
+    }
+    #next:hover { background: #c1dcff; }
+    @media (prefers-reduced-motion: reduce) { .track::after { animation: none; } }
+    @media (forced-colors: active) {
+      button { border: 1px solid ButtonText; }
+      .track { background: GrayText; }
+      .track::after { background: Highlight; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <button id="minimize" type="button" aria-label="__MINIMIZE__">
+      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path stroke="currentColor" d="M1 6.5h10"/></svg>
+    </button>
+    <button id="cancel" type="button" aria-label="__CLOSE__">
+      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path stroke="currentColor" d="M1 1l10 10M11 1L1 11"/></svg>
+    </button>
+  </header>
+  <main>
+    <h1>__TITLE__</h1>
+    <p>__DESCRIPTION__</p>
+    <div class="track" aria-hidden="true"></div>
+    <img src="data:image/png;base64,__LOGO__" width="56" height="56" alt="SOFT.Connect" draggable="false">
+    <button id="next" type="button">__NEXT__</button>
+  </main>
+  <script>
+    const send = value => window.chrome.webview.postMessage(value)
+    document.querySelector('#minimize').onclick = () => send('minimize')
+    document.querySelector('#cancel').onclick = () => send('cancel')
+    document.querySelector('#next').onclick = () => send('next')
+    document.onkeydown = event => {
+      if (event.key === 'Escape') send('cancel')
+    }
+    send('ready')
+  </script>
+</body>
+</html>

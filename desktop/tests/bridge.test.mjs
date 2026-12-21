@@ -1,0 +1,94 @@
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { setImmediate as tick } from 'node:timers/promises'
+
+const script = readFileSync(new URL('../src-tauri/src/bridge.js', import.meta.url), 'utf8')
+
+function load(invoke, origin = 'https://connect.salesof.tech', frame = false, os = 'windows') {
+  const window = new EventTarget()
+  window.__TAURI_INTERNALS__ = { invoke(action, { signal, request }) {
+    if (action === 'desktop_feature') return invoke(request)
+    assert.equal(action, 'desktop_signal')
+    return invoke(signal)
+  } }
+  const platform = os === 'windows' ? 'windows-x86_64' : 'darwin-aarch64'
+  runInNewContext(script.replace('__CONNECT_VERSION__', '0.1.3').replace('__CONNECT_PLATFORM__', platform).replace('__CONNECT_OS__', os), {
+    window, self: window, top: frame ? {} : window, location: { origin },
+    document: { documentElement: { lang: 'ru' } }, navigator: { userAgent: 'test-webview' }, Event, CustomEvent,
+  })
+  return window
+}
+
+test('no native bridge in a frame or on a foreign origin', () => {
+  assert.equal(load(null, undefined, true).softDesktop, undefined)
+  assert.equal(load(null, 'https://connect.salesof.tech.example').softDesktop, undefined)
+  assert.equal(load(null, 'https://connect.salesoftech.com').softDesktop.version, 1)
+  assert.equal(load(null).softDesktop.platform, 'windows-x86_64')
+  assert.equal(load(null, undefined, false, 'macos').softDesktop.platform, 'darwin-aarch64')
+  assert.equal(load(null).softDesktop.appVersion, '0.1.3')
+})
+
+test('await session status, revoke during pending OS prompt and ignore stale results', async () => {
+  const signals = []
+  const first = Promise.withResolvers()
+  const prompt = Promise.withResolvers()
+  const window = load(signal => {
+    if (signal.type === 'status') assert.equal(signal.agent, 'test-webview')
+    signals.push(signal.type)
+    if (signals.length === 1) return first.promise
+    return signal.enabled ? prompt.promise : true
+  })
+  const events = []
+  window.addEventListener('connect:desktop-permission', event => events.push(event.detail.enabled))
+  const bridge = window.softDesktop
+  bridge.setStatus({ staff: true, blocked: false, unread: 2 })
+  bridge.setNotifications(true, true)
+  await tick()
+  assert.deepEqual(signals, ['status'])
+  first.resolve(true)
+  await tick()
+  bridge.setStatus({ staff: false, blocked: true, unread: 0 })
+  bridge.setNotifications(false)
+  await tick()
+  assert.deepEqual(signals, ['status', 'permission', 'status', 'permission'])
+  prompt.resolve(true)
+  await tick()
+  assert.deepEqual(events, [])
+})
+
+test('call dismissal cannot race ahead of delayed banner delivery', async () => {
+  const signals = []
+  const banner = Promise.withResolvers()
+  const { softDesktop } = load(({ type }) => {
+    signals.push(type)
+    return type === 'ring' ? banner.promise : true
+  })
+  softDesktop.incomingCall({ id: 1, kind: 'direct' })
+  softDesktop.clearIncomingCall()
+  await tick()
+  assert.deepEqual(signals, ['ring'])
+  banner.resolve(true)
+  await tick()
+  assert.deepEqual(signals, ['ring', 'clear'])
+})
+
+test('the v1 bridge exposes only available typed operations and ignores extra banner fields', async () => {
+  const calls = []
+  const { softDesktop: bridge } = load(request => { calls.push(request); return true })
+  assert.equal(bridge.version, 1)
+  assert.equal(bridge.appVersion, '0.1.3')
+  assert.equal(load(null, undefined, false, 'macos').softDesktop.resources, undefined)
+  assert.equal(bridge.invoke, undefined)
+  assert.equal(bridge.exec, undefined)
+  assert.equal(Object.isFrozen(bridge), true)
+  assert.equal(await bridge.resources(), null)
+  bridge.setStatus({ staff: true, blocked: false, unread: 2 })
+  await bridge.customNotice({ id: 33, tone: 'soft', volume: 70, url: 'https://untrusted.invalid', body: 'private' })
+  await bridge.resources()
+  await bridge.setAutostart(false)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(1))), [
+    { type: 'banner', id: 33, tone: 'soft', volume: 70 }, { type: 'resources' }, { type: 'startup', enabled: false },
+  ])
+})
