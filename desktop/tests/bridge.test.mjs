@@ -25,6 +25,8 @@ test('no native bridge in a frame or on a foreign origin', () => {
   assert.equal(load(null, undefined, true).softDesktop, undefined)
   assert.equal(load(null, 'https://connect.salesof.tech.example').softDesktop, undefined)
   assert.equal(load(null, 'https://connect.salesoftech.com').softDesktop.version, 1)
+  assert.equal(load(null, 'https://connect.salesoftech.com').softDesktop.linkHandoff, true)
+  assert.equal(load(null, undefined, false, 'macos').softDesktop.linkHandoff, true)
   assert.equal(load(null).softDesktop.platform, 'windows-x86_64')
   assert.equal(load(null, undefined, false, 'macos').softDesktop.platform, 'darwin-aarch64')
   assert.equal(load(null).softDesktop.appVersion, '0.1.3')
@@ -56,6 +58,40 @@ test('await session status, revoke during pending OS prompt and ignore stale res
   prompt.resolve(true)
   await tick()
   assert.deepEqual(events, [])
+})
+
+test('custom delivery is explicit and the previous system request remains the default', async () => {
+  for (const os of ['windows', 'macos']) {
+    const calls = []
+    const window = load(signal => {
+      if (signal.type === 'permission') calls.push([signal.enabled, signal.request, signal.custom])
+      return signal.type === 'status' || signal.custom
+    }, undefined, false, os)
+    const results = []
+    window.addEventListener('connect:desktop-permission', event => results.push(event.detail.enabled))
+    const bridge = window.softDesktop
+    assert.equal(bridge.customNoticePermission, true)
+    bridge.setStatus({ staff: true, blocked: false, unread: 2 })
+    bridge.setNotifications(true, true)
+    await tick()
+    bridge.setNotifications(true, false, true)
+    await tick()
+    bridge.setNotifications(false)
+    await tick()
+    assert.deepEqual(calls, [[true, true, false], [true, false, true], [false, false, false]])
+    assert.deepEqual(results, [false, true])
+  }
+})
+
+test('Windows opens only its fixed notification settings after session status', async () => {
+  const calls = []
+  const bridge = load(request => { calls.push(request); return true }).softDesktop
+  assert.equal(load(null, undefined, false, 'macos').softDesktop.openNotificationSettings, undefined)
+  assert.equal(await bridge.openNotificationSettings(), null)
+  assert.deepEqual(calls, [])
+  bridge.setStatus({ staff: true, blocked: false, unread: 2 })
+  assert.equal(await bridge.openNotificationSettings('https://untrusted.invalid'), true)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(1))), [{ type: 'notification-settings' }])
 })
 
 test('call dismissal cannot race ahead of delayed banner delivery', async () => {

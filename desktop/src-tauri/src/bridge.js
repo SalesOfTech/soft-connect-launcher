@@ -21,13 +21,18 @@
   Object.defineProperty(window, 'softDesktop', {
     value: Object.freeze({
       version: 1,
+      linkHandoff: true,
       appVersion: '__CONNECT_VERSION__',
       platform: '__CONNECT_PLATFORM__',
       getAutostart: () => feature({ type: 'startup' }),
       setAutostart: enabled => feature({ type: 'startup', enabled }),
-      ...('__CONNECT_OS__' === 'windows' ? { resources: () => feature({ type: 'resources' }) } : {}),
+      ...('__CONNECT_OS__' === 'windows' ? {
+        resources: () => feature({ type: 'resources' }),
+        openNotificationSettings: () => feature({ type: 'notification-settings' }),
+      } : {}),
       cursorOverlay: overlay => feature({ type: 'pointers', overlay }),
       customNotice: ({ id, tone, volume }) => feature({ type: 'banner', id, tone, volume }),
+      customNoticePermission: true,
       previewSound: ({ tone, volume }) => feature({ type: 'sound', tone, volume }),
       nativeUpdatePrompt: true,
       setStatus({ blocked, staff, unread }) {
@@ -38,12 +43,12 @@
         status = status.then(() => send({ type: 'status', blocked: blocked !== false, staff: staff === true, unread, lang, agent }))
         if (slept) window.dispatchEvent(new Event('connect:desktop-wake'))
       },
-      setNotifications(enabled, request = false) {
+      setNotifications(enabled, request = false, custom = false) {
         const generation = ++permissionGeneration
         // Do not wait for an OS permission dialog to revoke access on logout.
         void status.then(async ready => {
           if (generation !== permissionGeneration || (!ready && enabled)) return
-          const allowed = await send({ type: 'permission', enabled, request, generation })
+          const allowed = await send({ type: 'permission', enabled, request, custom, generation })
           if (enabled && generation === permissionGeneration) {
             window.dispatchEvent(new CustomEvent('connect:desktop-permission', { detail: { enabled: allowed === true } }))
           }

@@ -7,10 +7,50 @@ use tauri_plugin_autostart::ManagerExt;
 // Keep only the most recent explicit destination while the web app is starting,
 // signing in or protecting a draft. Never persist URLs or send arbitrary OS input.
 #[derive(Default)]
-struct PendingLink(Mutex<Option<String>>);
+struct PendingLink(Mutex<Option<Destination>>);
 
-fn route(uri: &str) -> Option<&str> {
-    let path = uri.strip_prefix("softconnect://open")?;
+struct Destination {
+    path: String,
+    handoff: Option<String>,
+    proxy: bool,
+}
+
+impl Destination {
+    fn detail(&self) -> serde_json::Value {
+        match &self.handoff {
+            Some(id) => serde_json::json!({ "path": self.path, "handoff": id }),
+            None => serde_json::Value::String(self.path.clone()),
+        }
+    }
+}
+
+fn route(uri: &str) -> Option<Destination> {
+    let (address, handoff) = match uri.split_once("#handoff=") {
+        Some((address, id)) => {
+            if id.len() != 32 || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
+            }
+            (address, Some(id.to_owned()))
+        }
+        None => (uri, None),
+    };
+    // The correlation ID grants no access. Never forward a raw URL, token,
+    // query string, or host provided by the caller to the webview.
+    let (path, proxy) = if let Some(path) = address.strip_prefix("softconnect://open") {
+        (path, false)
+    } else if handoff.is_some() {
+        (address.strip_prefix("softconnect://proxy")?, true)
+    } else {
+        return None;
+    };
+    Some(Destination {
+        path: allowed_path(path)?.to_owned(),
+        handoff,
+        proxy,
+    })
+}
+
+fn allowed_path(path: &str) -> Option<&str> {
     match path {
         "/home" | "/chats" | "/chats/voice" | "/tickets" | "/tasks" | "/projects"
         | "/knowledge" | "/mail" | "/accesses" => Some(path),
@@ -36,7 +76,7 @@ fn route(uri: &str) -> Option<&str> {
     }
 }
 
-fn argument(args: &[String]) -> Option<&str> {
+fn argument(args: &[String]) -> Option<Destination> {
     let [_, uri] = args else { return None };
     route(uri)
 }
@@ -96,13 +136,29 @@ pub(super) fn from_args(app: &AppHandle, args: &[String]) -> bool {
     true
 }
 
-fn enqueue(app: &AppHandle, path: &str) {
+fn enqueue(app: &AppHandle, destination: Destination) {
     if let Ok(mut pending) = app.state::<PendingLink>().0.lock() {
-        *pending = Some(path.to_owned());
+        *pending = Some(destination);
     }
     crate::foreground(app);
     if let Some(window) = app.get_webview_window("main") {
         dispatch(&window);
+    }
+}
+
+// Only called when creating the main window. An already running instance
+// keeps its current origin, session and drafts, including on a proxy link.
+pub(super) fn initial_home(app: &AppHandle) -> &'static str {
+    let pending = app.state::<PendingLink>();
+    let current = pending.0.lock().ok();
+    startup_url(current.as_deref().and_then(Option::as_ref))
+}
+
+fn startup_url(destination: Option<&Destination>) -> &'static str {
+    if destination.is_some_and(|link| link.proxy) {
+        "https://connect.salesoftech.com/"
+    } else {
+        crate::HOME
     }
 }
 
@@ -118,10 +174,10 @@ pub(super) fn dispatch(window: &WebviewWindow) {
     if !session.0.lock().is_ok_and(|s| s.fresh() && !s.blocked) {
         return;
     }
-    let Some(path) = links.0.lock().ok().and_then(|mut link| link.take()) else {
+    let Some(destination) = links.0.lock().ok().and_then(|mut link| link.take()) else {
         return;
     };
-    let detail = serde_json::Value::String(path.clone());
+    let detail = destination.detail();
     if window
         .eval(format!(
             "window.dispatchEvent(new CustomEvent('connect:desktop-link',{{detail:{detail}}}))"
@@ -129,7 +185,7 @@ pub(super) fn dispatch(window: &WebviewWindow) {
         .is_err()
     {
         if let Ok(mut pending) = links.0.lock() {
-            pending.get_or_insert(path);
+            pending.get_or_insert(destination);
         }
     }
 }
@@ -251,7 +307,9 @@ mod tests {
             "/chats/groups/4",
         ] {
             let args = ["app".to_owned(), format!("softconnect://open{path}")];
-            assert_eq!(argument(&args), Some(path));
+            let link = argument(&args).unwrap();
+            assert_eq!(link.detail(), path);
+            assert_eq!(startup_url(Some(&link)), crate::HOME);
         }
         for value in [
             "",
@@ -284,6 +342,53 @@ mod tests {
         ] {
             assert!(route(value).is_none());
         }
+    }
+
+    #[test]
+    fn handoff_only_selects_fixed_hosts_and_preserves_the_path_allowlist() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        assert_eq!(startup_url(None), crate::HOME);
+        for (host, home) in [
+            ("open", crate::HOME),
+            ("proxy", "https://connect.salesoftech.com/"),
+        ] {
+            for path in ["/tickets/123", "/tasks/2", "/chats/direct/1", "/home"] {
+                let uri = format!("softconnect://{host}{path}#handoff={ID}");
+                let link = argument(&["app".to_owned(), uri]).unwrap();
+                assert_eq!(startup_url(Some(&link)), home);
+                assert_eq!(
+                    link.detail(),
+                    serde_json::json!({"path": path, "handoff": ID})
+                );
+            }
+            for suffix in [
+                "/tasks/1#handoff=",
+                "/tasks/1#handoff=0123456789abcdef0123456789abcde",
+                "/tasks/1#handoff=0123456789abcdef0123456789abcdef0",
+                "/tasks/1#handoff=0123456789ABCDEF0123456789abcdef",
+                "/tasks/1#handoff=0123456789abcdef0123456789abcdeg",
+                "/tasks/1#handoff=0123456789abcdef0123456789abcdef#other",
+                "/tasks/1#handoff=0123456789abcdef0123456789abcdef?x=1",
+                "/tasks/1#other=0123456789abcdef0123456789abcdef",
+            ] {
+                assert!(route(&format!("softconnect://{host}{suffix}")).is_none());
+            }
+            for path in [
+                "/tasks/001",
+                "/tasks/%31",
+                "/tasks/0",
+                "/tasks/1?filter=x",
+                "/tasks/1#",
+                "/admin",
+                "/login",
+                "/chats/telegram/1",
+                "/tasks/../tickets/1",
+            ] {
+                assert!(route(&format!("softconnect://{host}{path}#handoff={ID}")).is_none());
+            }
+        }
+        assert!(route("softconnect://proxy/tasks/1").is_none());
+        assert!(route(&format!("softconnect://proxy.invalid/tasks/1#handoff={ID}")).is_none());
     }
 
     #[test]

@@ -73,6 +73,8 @@ enum Signal {
     Permission {
         enabled: bool,
         request: bool,
+        #[serde(default)]
+        custom: bool,
         generation: u32,
     },
     Notice {
@@ -94,13 +96,30 @@ enum Target {
     Call(u32, CallKind),
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Delivery {
+    System,
+    Connect,
+}
+
+impl Delivery {
+    fn permits(self, target: Target, banner: bool) -> bool {
+        // Calls always go through the separate OS permission check. Older
+        // pages requested system permission before selecting a custom banner.
+        match target {
+            Target::Call(..) => !banner,
+            Target::Inbox(_) => banner || self == Self::System,
+        }
+    }
+}
+
 struct Session {
     staff: bool,
     blocked: bool,
     last: Option<Instant>,
     lang: &'static str,
     agent: Option<reqwest::header::HeaderValue>,
-    allowed: bool,
+    delivery: Option<Delivery>,
     generation: u32,
     epoch: u64,
     next: u64,
@@ -119,7 +138,7 @@ impl Default for Session {
             last: None,
             lang: "ru",
             agent: None,
-            allowed: false,
+            delivery: None,
             generation: 0,
             epoch: 0,
             next: SystemTime::now()
@@ -141,7 +160,7 @@ impl Session {
     }
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.allowed = false;
+        self.delivery = None;
         self.pending.clear();
         self.ring_at = None;
         self.last_notice = None;
@@ -151,8 +170,11 @@ impl Session {
         self.pending
             .retain(|(_, target)| matches!(target, Target::Inbox(_)));
     }
-    fn reserve(&mut self, target: Target) -> Option<u64> {
-        if !self.allowed || !self.fresh() || self.pending.iter().any(|(_, t)| *t == target) {
+    fn reserve(&mut self, target: Target, banner: bool) -> Option<u64> {
+        if !self.delivery?.permits(target, banner)
+            || !self.fresh()
+            || self.pending.iter().any(|(_, t)| *t == target)
+        {
             return None;
         }
         match target {
@@ -179,7 +201,7 @@ impl Session {
         Some(self.next)
     }
     fn take(&mut self, key: u64) -> Option<Target> {
-        if !self.allowed || !self.staff {
+        if self.delivery.is_none() || !self.staff {
             return None;
         }
         let at = self.pending.iter().position(|(id, _)| *id == key)?;
@@ -333,6 +355,9 @@ enum Feature {
         enabled: Option<bool>,
     },
     Resources,
+    #[cfg(windows)]
+    #[serde(rename = "notification-settings")]
+    NotificationSettings {},
     Pointers {
         overlay: pointers::Overlay,
     },
@@ -373,6 +398,12 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
                 .await
                 .ok()?
                 .ok()
+        }
+        #[cfg(windows)]
+        Feature::NotificationSettings {}
+            if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) =>
+        {
+            ok(tauri_plugin_opener::open_url("ms-settings:notifications", None::<&str>).is_ok())
         }
         Feature::Pointers { overlay } => ok(pointers::handle(&window, overlay)),
         Feature::Sound { tone, volume }
@@ -450,6 +481,7 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
         Signal::Permission {
             enabled,
             request,
+            custom,
             generation,
         } => {
             let epoch = {
@@ -471,18 +503,24 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
             if !enabled {
                 return true;
             }
-            let granted =
+            let delivery = if custom {
+                // A Connect banner is our own local window. Never ask the OS
+                // for toast access when the user chose that delivery mode.
+                Some(Delivery::Connect)
+            } else {
                 tauri::async_runtime::spawn_blocking(move || notices::permission(request))
                     .await
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    .then_some(Delivery::System)
+            };
             let Ok(mut s) = shell.0.lock() else {
                 return false;
             };
             if s.epoch != epoch || !s.fresh() {
                 return false;
             }
-            s.allowed = granted;
-            granted
+            s.delivery = delivery;
+            delivery.is_some()
         }
         Signal::Clear => {
             if let Ok(mut s) = shell.0.lock() {
@@ -511,7 +549,7 @@ async fn deliver(
         let Ok(mut s) = shell.0.lock() else {
             return false;
         };
-        let Some(key) = s.reserve(target) else {
+        let Some(key) = s.reserve(target, banner.is_some()) else {
             return false;
         };
         (key, s.lang)
@@ -525,16 +563,19 @@ async fn deliver(
         {
             return false;
         }
-        let ok = banner.is_some_and(|(tone, volume)| {
-            banners::show(&app, key, label(lang, "message"), tone, volume)
-        }) || notices::show(
-            &app,
-            key,
-            call,
-            label(lang, if call { "call" } else { "message" }),
-            label(lang, "accept"),
-            label(lang, "decline"),
-        );
+        let ok = match banner {
+            Some((tone, volume)) => banners::show(&app, key, label(lang, "message"), tone, volume),
+            // Both native platforms check current OS permission before showing
+            // a toast, including a call while Connect banners are enabled.
+            None => notices::show(
+                &app,
+                key,
+                call,
+                label(lang, if call { "call" } else { "message" }),
+                label(lang, "accept"),
+                label(lang, "decline"),
+            ),
+        };
         let cleared = {
             let Ok(mut s) = state.0.lock() else {
                 return false;
@@ -705,7 +746,8 @@ fn main() {
             state.section = section_args(&std::env::args().collect::<Vec<_>>());
         }
         setup_tray(app.handle())?;
-        let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(HOME.parse()?))
+        let home = launch::initial_home(app.handle());
+        let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(home.parse()?))
             .title("SOFT.Connect")
             .inner_size(1280.0, 820.0)
             .min_inner_size(720.0, 500.0)
@@ -780,7 +822,11 @@ mod tests {
     use super::*;
     #[test]
     fn feature_payloads_are_closed() {
+        #[cfg(windows)]
+        assert!(serde_json::from_str::<Feature>(r#"{"type":"notification-settings"}"#).is_ok());
         for raw in [
+            r#"{"type":"notification-settings","url":"https://external.invalid"}"#,
+            r#"{"type":"notification-settings","args":[]}"#,
             r#"{"type":"startup","enabled":true,"args":["/unknown"]}"#,
             r#"{"type":"sound","tone":"file","volume":50}"#,
             r#"{"type":"banner","id":5,"tone":"soft","volume":50,"url":"https://external.invalid"}"#,
@@ -845,19 +891,43 @@ mod tests {
         }
     }
     #[test]
+    fn custom_permission_is_explicit_and_never_activates_system_messages() {
+        let legacy = r#"{"type":"permission","enabled":true,"request":false,"generation":1}"#;
+        assert!(matches!(
+            serde_json::from_str::<Signal>(legacy),
+            Ok(Signal::Permission { custom: false, .. })
+        ));
+        let mut s = Session {
+            delivery: Some(Delivery::Connect),
+            ..Session::default()
+        };
+        assert_eq!(s.reserve(Target::Inbox(1), true), None);
+        s.staff = true;
+        s.last = Some(Instant::now());
+        assert_eq!(s.reserve(Target::Inbox(1), false), None);
+        let key = s.reserve(Target::Inbox(1), true).unwrap();
+        let call = Target::Call(2, CallKind::Direct);
+        assert_eq!(s.reserve(call, true), None);
+        assert!(s.reserve(call, false).is_some());
+        s.clear();
+        assert_eq!(s.take(key), None);
+        assert_eq!(s.reserve(Target::Inbox(3), true), None);
+        assert_eq!(s.reserve(call, false), None);
+    }
+    #[test]
     fn account_freshness_and_single_use() {
         let mut s = Session::default();
         assert!(!s.fresh());
         s.staff = true;
         s.last = Some(Instant::now());
-        s.allowed = true;
-        let token = s.reserve(Target::Inbox(1)).unwrap();
+        s.delivery = Some(Delivery::System);
+        let token = s.reserve(Target::Inbox(1), false).unwrap();
         assert_eq!(s.take(token), Some(Target::Inbox(1)));
         assert_eq!(s.take(token), None);
-        let ring = s.reserve(Target::Call(2, CallKind::Direct)).unwrap();
+        let ring = s.reserve(Target::Call(2, CallKind::Direct), false).unwrap();
         s.clear_ring();
         assert!(s.take(ring).is_none());
-        let next = s.reserve(Target::Call(3, CallKind::Direct)).unwrap();
+        let next = s.reserve(Target::Call(3, CallKind::Direct), false).unwrap();
         s.clear();
         assert!(s.take(next).is_none());
         s.last = Some(Instant::now() - Duration::from_secs(55));

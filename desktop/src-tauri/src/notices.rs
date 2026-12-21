@@ -59,7 +59,18 @@ mod platform {
         },
     };
 
+    // Must match both the NSIS Start menu shortcut and the Shell identity.
+    // Falling back to a different app's AUMID would bypass user preferences.
     const APP_ID: &str = "tech.salesof.connect";
+    #[test]
+    fn notifications_use_the_installed_app_identity() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["identifier"], APP_ID);
+        let shortcut = include_str!("../native/shortcuts.c");
+        assert!(shortcut.contains(&format!("app_id[] = L\"{APP_ID}\"")));
+    }
+
     const CALL_TAG: &str = "incoming";
     const CALL_GROUP: &str = "calls";
     struct ActiveCall {
