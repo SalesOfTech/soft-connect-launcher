@@ -14,7 +14,7 @@ on:
         required: true
         default: all
         type: choice
-        options: [all, windows, macos, macos-arm64, macos-intel]
+        options: [all, windows, macos, macos-arm64, macos-intel, macos-arm64-26]
       sha:
         description: Full current main commit SHA (required for package)
         type: string
@@ -69,6 +69,9 @@ jobs:
               'macos-intel': ('macos-15-intel', 'x86_64-apple-darwin'),
           }
           selected = os.environ['PLATFORM']
+          if selected == 'macos-arm64-26':
+              selected = 'macos-arm64'
+              platforms[selected] = ('macos-26', 'aarch64-apple-darwin')
           include = [dict(runner=runner, target=target) for name, (runner, target) in platforms.items()
                      if selected in ('all', name) or (selected == 'macos' and name.startswith('macos-'))]
           if not include:
