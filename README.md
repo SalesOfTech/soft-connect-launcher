@@ -28,6 +28,8 @@ cargo test --locked --manifest-path src-tauri/installer/Cargo.toml
 
 The manual build workflow supports separate platform targets. Packaging requires the reviewed revision of main. It has read-only repository permissions and no release signing credentials.
 
+The workflow also opens temporary native windows in an interactive desktop session with one display. It checks the frame controls, a silent local banner and the click-through presentation pointers without signing in. To include the window checks in a local Cargo test run, set `CONNECT_NATIVE_WINDOW_TEST=1`. The test executable uses only bundled pages and has no access to the staff site.
+
 ### Windows setup
 
 The Windows package uses a local WebView2 window for a clean, per-user installation and for removal that keeps the profile. NSIS still owns directory validation, progress, registration and removal. Choose the folder or advanced options to use the standard wizard. Existing installations, elevated runs, high contrast, missing WebView2 and recovery paths use the standard wizard. Unattended updates skip the window.

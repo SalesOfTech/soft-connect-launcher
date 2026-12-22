@@ -1,11 +1,15 @@
 [package]
 name = "soft-connect"
-version = "0.1.10"
+version = "0.1.11"
 description = "SOFT.Connect staff desktop client"
 authors = ["SalesOfTech"]
 edition = "2021"
 rust-version = "1.90"
 publish = false
+
+[[test]]
+name = "windows"
+harness = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

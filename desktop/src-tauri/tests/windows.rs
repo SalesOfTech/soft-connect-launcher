@@ -1,0 +1,178 @@
+//! Native smoke test. Cocoa needs the event loop on the process main thread.
+//! Only the local, CSP-restricted notice document is loaded. No IPC or account.
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{mpsc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{
+    webview::PageLoadEvent, AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
+
+#[allow(dead_code)]
+#[path = "../src/banners.rs"]
+mod banners;
+#[allow(dead_code)]
+#[path = "../src/frame.rs"]
+mod frame;
+
+struct Shell(Mutex<Session>);
+struct Session {
+    fresh: bool,
+    pending: Vec<(u64, ())>,
+}
+
+impl Session {
+    fn fresh(&self) -> bool {
+        self.fresh
+    }
+}
+
+fn activate_notice(_: u64) {
+    eprintln!("Unexpected activation of a test notice");
+    std::process::exit(1);
+}
+
+fn wait_for(description: &str, check: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < Duration::from_secs(12), "{description}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn exercise(app: &AppHandle, main: &WebviewWindow) {
+    use frame::{handle, Action};
+
+    wait_for("main window did not appear", || main.is_visible().unwrap());
+    assert!(main.is_decorated().unwrap());
+    assert!(handle(main, Action::Ready));
+    wait_for("native title bar remained", || {
+        !main.is_decorated().unwrap()
+    });
+    let original = main.outer_size().unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        let menu = app.menu().expect("missing macOS menu");
+        assert!(
+            menu.items().unwrap().iter().any(|item| {
+                item.as_submenu().is_some_and(|view| {
+                    view.text().unwrap() == "View" && view.get("connect-fullscreen").is_some()
+                })
+            }),
+            "missing fullscreen command in View"
+        );
+        assert!(!main.is_fullscreen().unwrap());
+        assert!(handle(main, Action::Fullscreen));
+        // Tao can update its flag before the native Spaces transition finishes.
+        wait_for("window did not enter fullscreen", || {
+            let size = main.outer_size().unwrap();
+            main.is_fullscreen().unwrap()
+                && size.width > original.width
+                && size.height > original.height
+        });
+        assert!(handle(main, Action::Full));
+        assert!(handle(main, Action::Fullscreen));
+        wait_for("window did not leave fullscreen", || {
+            !main.is_fullscreen().unwrap() && main.outer_size().unwrap() == original
+        });
+    }
+    #[cfg(windows)]
+    {
+        assert!(!main.is_maximized().unwrap());
+        assert!(handle(main, Action::Maximize));
+        wait_for("window did not maximize", || {
+            main.is_maximized().unwrap() && main.outer_size().unwrap().width > original.width
+        });
+        assert!(handle(main, Action::Maximized));
+        assert!(handle(main, Action::Maximize));
+        wait_for("window did not restore", || {
+            !main.is_maximized().unwrap() && main.outer_size().unwrap() == original
+        });
+    }
+    assert!(!main.is_decorated().unwrap());
+    assert!(handle(main, Action::Hide));
+    wait_for("main window did not hide", || !main.is_visible().unwrap());
+
+    assert!(banners::show(app, 1, "Preview", banners::Tone::Soft, 0));
+    let notice = app.get_webview_window("notice-1").expect("missing banner");
+    assert!(notice.is_visible().unwrap());
+    assert!(!notice.is_decorated().unwrap());
+    assert!(!main.is_visible().unwrap());
+    banners::clear(app);
+    wait_for("banner did not close", || {
+        app.get_webview_window("notice-1").is_none()
+    });
+
+    // Keep key 2 pending so this rejection depends on session freshness.
+    app.state::<Shell>().0.lock().unwrap().fresh = false;
+    assert!(!banners::show(app, 2, "Preview", banners::Tone::Soft, 0));
+    assert!(app.get_webview_window("notice-2").is_none());
+}
+
+fn main() {
+    if std::env::var("CONNECT_NATIVE_WINDOW_TEST").as_deref() != Ok("1") {
+        eprintln!("Native window test skipped (opt in with CONNECT_NATIVE_WINDOW_TEST=1)");
+        return;
+    }
+    assert!(
+        cfg!(any(windows, target_os = "macos")),
+        "unsupported platform"
+    );
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(90));
+        eprintln!("Native window test timed out");
+        std::process::exit(1);
+    });
+    let (done, outcome) = mpsc::channel();
+    let app = tauri::Builder::default()
+        .manage(Shell(Mutex::new(Session {
+            fresh: true,
+            pending: vec![(1, ()), (2, ())],
+        })))
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            frame::setup_fullscreen(app.handle())?;
+            let (loaded, ready) = mpsc::sync_channel(1);
+            let main =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("notice.html".into()))
+                    .inner_size(560., 360.)
+                    .on_navigation(|url| {
+                        url.path() == "/notice.html"
+                            && matches!(
+                                (url.scheme(), url.host_str()),
+                                ("tauri", Some("localhost"))
+                                    | ("http" | "https", Some("tauri.localhost"))
+                            )
+                    })
+                    .on_page_load(move |_, event| {
+                        if event.event() == PageLoadEvent::Finished
+                            && event.url().path() == "/notice.html"
+                        {
+                            let _ = loaded.try_send(());
+                        }
+                    })
+                    .build()?;
+            let handle = app.handle().clone();
+            thread::spawn(move || {
+                let passed = catch_unwind(AssertUnwindSafe(|| {
+                    ready
+                        .recv_timeout(Duration::from_secs(15))
+                        .expect("offline document did not load");
+                    exercise(&handle, &main);
+                }))
+                .is_ok();
+                let _ = done.send(passed);
+                handle.exit(if passed { 0 } else { 1 });
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("native application setup");
+    let code = app.run_return(|_, _| {});
+    assert_eq!(code, 0, "native application failed");
+    assert_eq!(outcome.try_recv(), Ok(true), "native checks did not finish");
+    println!("Native window, restore, hide and offline notice checks passed");
+}

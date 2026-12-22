@@ -127,9 +127,23 @@ jobs:
           $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
           & ./src-tauri/installer/build.ps1 -Target $env:TARGET
           & ./src-tauri/installer/smoke-wizard.ps1
+      - name: Check native pointer windows on the runner desktop
+        run: |
+          if ($IsWindows) {
+            $program = Join-Path $env:RUNNER_TEMP 'pointer-test.exe'
+            clang -std=c17 tests/pointers.c src-tauri/native/pointers.c -o $program -luser32 -lgdi32
+          } else {
+            $program = Join-Path $env:RUNNER_TEMP 'pointer-test'
+            xcrun clang -fobjc-arc -fblocks tests/pointers.m src-tauri/native/pointers.m -framework AppKit -framework CoreGraphics -framework Foundation -o $program
+          }
+          if ($LASTEXITCODE) { throw 'Pointer test compilation failed' }
+          & $program
+          if ($LASTEXITCODE -eq 77) { throw 'A single interactive display is required' }
+          if ($LASTEXITCODE) { throw 'Pointer window test failed' }
       - name: Test the locked native application
         env:
           BUILD_MODE: ${{ inputs.mode }}
+          CONNECT_NATIVE_WINDOW_TEST: '1'
         run: |
           $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
           $cargoProfile = if ($env:BUILD_MODE -eq 'package') { 'release' } else { 'dev' }

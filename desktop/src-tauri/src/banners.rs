@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Mutex,
+    mpsc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
@@ -32,8 +32,7 @@ pub fn preview(tone: Tone, volume: u8) -> bool {
     true
 }
 
-pub fn clear(app: &AppHandle) {
-    let id = BANNER.swap(0, Ordering::SeqCst);
+fn destroy(app: &AppHandle, id: u64) {
     if id != 0 {
         if let Some(view) = app.get_webview_window(&format!("notice-{id}")) {
             let _ = view.destroy();
@@ -41,17 +40,30 @@ pub fn clear(app: &AppHandle) {
     }
 }
 
-fn dismiss(app: &AppHandle, key: u64) {
-    if BANNER
-        .compare_exchange(key, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        if let Some(view) = app.get_webview_window(&format!("notice-{key}")) {
-            let _ = view.destroy();
-        }
-    }
+pub fn clear(app: &AppHandle) {
+    destroy(app, BANNER.swap(0, Ordering::SeqCst));
 }
 
+fn dismiss(app: &AppHandle, key: u64) -> bool {
+    let active = BANNER
+        .compare_exchange(key, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    // The view may have been built after clear() retired its key.
+    destroy(app, key);
+    active
+}
+
+fn current(app: &AppHandle, key: u64) -> bool {
+    BANNER.load(Ordering::SeqCst) == key
+        && app
+            .state::<crate::Shell>()
+            .0
+            .lock()
+            .is_ok_and(|s| s.fresh() && s.pending.iter().any(|(id, _)| *id == key))
+}
+
+// Called on the delivery worker, never on the event loop. Building a hidden
+// WebView is not proof that its local document loaded or the window appeared.
 pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume: u8) -> bool {
     let Some(main) = app.get_webview_window("main") else {
         return false;
@@ -72,8 +84,18 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
     } else {
         (f64::from(area.position.y) + f64::from(area.size.height)) / scale - 100.
     };
-    clear(app);
-    BANNER.store(key, Ordering::SeqCst);
+    let previous = {
+        let state = app.state::<crate::Shell>();
+        let Ok(s) = state.0.lock() else {
+            return false;
+        };
+        if !s.fresh() || !s.pending.iter().any(|(id, _)| *id == key) {
+            return false;
+        }
+        BANNER.swap(key, Ordering::SeqCst)
+    };
+    destroy(app, previous);
+    let (ready, loaded) = mpsc::sync_channel(1);
     let handle = app.clone();
     let view = WebviewWindowBuilder::new(
         app,
@@ -105,11 +127,7 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
                 let app = handle.clone();
                 let open = url.path() == "/open";
                 std::thread::spawn(move || {
-                    if BANNER.load(Ordering::SeqCst) != key {
-                        return;
-                    }
-                    dismiss(&app, key);
-                    if open {
+                    if dismiss(&app, key) && open {
                         crate::activate_notice(key);
                     }
                 });
@@ -118,13 +136,9 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
             _ => false,
         }
     })
-    .on_page_load(move |view, event| {
-        if event.event() == PageLoadEvent::Finished && BANNER.load(Ordering::SeqCst) == key {
-            let body = serde_json::Value::String(message.into());
-            let _ = view.eval(format!(
-                "document.querySelector('strong').textContent={body}"
-            ));
-            let _ = view.show();
+    .on_page_load(move |_, event| {
+        if event.event() == PageLoadEvent::Finished && event.url().path() == "/notice.html" {
+            let _ = ready.try_send(());
         }
     })
     .build();
@@ -132,15 +146,40 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
         dismiss(app, key);
         return false;
     };
-    if BANNER.load(Ordering::SeqCst) != key
-        || !app
-            .state::<crate::Shell>()
-            .0
-            .lock()
-            .is_ok_and(|s| s.fresh() && s.pending.iter().any(|(id, _)| *id == key))
-    {
-        let _ = view.destroy();
-        return true;
+    let (painted, text_ready) = mpsc::sync_channel(1);
+    let body = serde_json::Value::String(message.into());
+    let script = format!(
+        "(() => {{ const label = document.querySelector('strong'); if (!label) return 0; \
+         label.textContent = {body}; return label.offsetWidth > 0 ? 1 : 0; }})()"
+    );
+    let display = || -> Result<(), &'static str> {
+        loaded
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "load")?;
+        if !current(app, key) {
+            return Err("retired");
+        }
+        view.eval_with_callback(script, move |result| {
+            let _ = painted.try_send(result == "1");
+        })
+        .map_err(|_| "evaluate")?;
+        if text_ready.recv_timeout(Duration::from_secs(2)) != Ok(true) {
+            return Err("layout");
+        }
+        if !current(app, key) {
+            return Err("retired");
+        }
+        view.show().map_err(|_| "show")?;
+        if !view.is_visible().unwrap_or(false) || !current(app, key) {
+            return Err("visibility");
+        }
+        Ok(())
+    };
+    if let Err(_stage) = display() {
+        #[cfg(test)]
+        eprintln!("Banner display failed at {_stage}");
+        dismiss(app, key);
+        return false;
     }
     play(tone, volume);
     let handle = app.clone();
