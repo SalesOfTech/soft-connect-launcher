@@ -105,9 +105,26 @@ pub fn handle(window: &WebviewWindow, action: Action) -> bool {
         Action::Hide => window.hide(),
         Action::Maximized => return window.is_maximized().unwrap_or(false),
         Action::Full => return window.is_fullscreen().unwrap_or(false),
-        Action::Fullscreen if cfg!(target_os = "macos") => window
-            .is_fullscreen()
-            .and_then(|current| window.set_fullscreen(!current)),
+        #[cfg(target_os = "macos")]
+        Action::Fullscreen => {
+            extern "C" {
+                fn connect_remember_frame(window: *mut std::ffi::c_void);
+            }
+            let main = window.clone();
+            window.run_on_main_thread(move || {
+                let Ok(current) = main.is_fullscreen() else {
+                    return;
+                };
+                if !current {
+                    if let Ok(ns) = main.ns_window() {
+                        // The WebviewWindow owns this NSWindow on the main thread.
+                        unsafe { connect_remember_frame(ns) };
+                    }
+                }
+                let _ = main.set_fullscreen(!current);
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
         Action::Fullscreen => return false,
         Action::Maximize => match window.is_maximized() {
             Ok(true) => window.unmaximize(),

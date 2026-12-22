@@ -14,6 +14,40 @@ void connect_reveal_banner(void *raw) {
     [banner orderFrontRegardless];
 }
 
+// Tao temporarily adds a native title bar when entering a Space. On some
+// versions of AppKit removing it on exit leaves the window one title bar
+// shorter. Capture the borderless frame before Tao starts the transition.
+void connect_remember_frame(void *raw) {
+    if (!raw || !NSThread.isMainThread) return;
+    NSWindow *window = (__bridge NSWindow *)raw;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    // Only the main workspace can enter full screen. Replace an outstanding
+    // observer if a previous attempt to enter the Space failed.
+    static id restore = nil;
+    if (restore) [center removeObserver:restore];
+    restore = nil;
+    if (!window.screen || (window.styleMask & (NSWindowStyleMaskTitled | NSWindowStyleMaskFullScreen))) return;
+    NSRect frame = window.frame;
+    NSRect display = window.screen.frame;
+    NSNumber *screenID = window.screen.deviceDescription[@"NSScreenNumber"];
+    restore = [center addObserverForName:NSWindowDidExitFullScreenNotification
+                                 object:window queue:nil usingBlock:^(NSNotification *note) {
+        [center removeObserver:restore];
+        restore = nil;
+        NSWindow *main = note.object;
+        // Give the delegate a chance to restore the borderless style first.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (restore || (main.styleMask & (NSWindowStyleMaskFullScreen | NSWindowStyleMaskTitled))) return;
+            if (![screenID isEqual:main.screen.deviceDescription[@"NSScreenNumber"]] ||
+                !NSEqualRects(display, main.screen.frame)) return;
+            NSRect actual = main.frame;
+            if (NSWidth(actual) == NSWidth(frame) && NSHeight(actual) < NSHeight(frame)) {
+                [main setFrame:frame display:YES animate:NO];
+            }
+        });
+    }];
+}
+
 // Used by the native window smoke test. Arm before toggling the window and
 // complete on the next main queue turn, after AppKit has notified its delegate.
 bool connect_watch_fullscreen(void *raw, bool entering, void (*finished)(void)) {

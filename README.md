@@ -4,7 +4,7 @@ The Windows and macOS shell loads the hosted SOFT.Connect interface in a system 
 
 ## What the shell does
 
-- Hosts a custom window frame, Windows Jump List, macOS Dock menu and native full screen. On a Mac use the green button or Control + Command + F.
+- Hosts a custom window frame, Windows Jump List, macOS Dock menu and native full screen. On a Mac use the green button or Control + Command + F. The launcher remembers the borderless window frame before entering full screen and restores lost height on exit if the display is unchanged.
 - Integrates notifications, incoming calls, launch at sign-in, and optional pointer overlays while presenting.
 - Checks the Windows sender with the same identity used for delivery. A missing settings row can be created by the first system toast. Explicit Windows and organization restrictions remain in effect.
 - Holds only the latest link or menu selection in memory while navigation is blocked, for up to 30 seconds. Signing out clears a pending selection.
