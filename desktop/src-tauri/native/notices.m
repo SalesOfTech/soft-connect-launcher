@@ -178,12 +178,13 @@ static void registerCallCategory(UNUserNotificationCenter *center, NSString *acc
     owner.callLabels = labels;
 }
 
-bool connect_notices_show(uint64_t key, bool call, const char *body,
+bool connect_notices_show(uint64_t key, bool call, const char *title, const char *body,
                           const char *acceptLabel, const char *declineLabel) {
     @autoreleasepool {
-        if (!owner || NSThread.isMainThread || !body) return false;
+        if (!owner || NSThread.isMainThread || !title || !body) return false;
+        NSString *heading = [NSString stringWithUTF8String:title];
         NSString *text = [NSString stringWithUTF8String:body];
-        if (!text.length) return false;
+        if (!heading.length || !text.length) return false;
         NSString *identifier = noticeID(key, call);
         UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
         if (call) {
@@ -206,7 +207,7 @@ bool connect_notices_show(uint64_t key, bool call, const char *body,
         }
 
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = @"SOFT.Connect";
+        content.title = heading;
         content.body = text;
         content.userInfo = @{@"key": @(key)};
         // The Connect client already plays the incoming ringtone.

@@ -61,6 +61,55 @@ enum CallKind {
     StaffInvitation,
 }
 
+// Never store presentation text in the activation queue. The receiver resolves
+// the original opaque ID against its current session when the user clicks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoticePreview {
+    title: String,
+    body: String,
+}
+
+fn display_line(text: &str, limit: usize) -> bool {
+    if text.len() > limit * 4 || text.trim().is_empty() || text.chars().count() > limit {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    !["://", "www.", "mailto:", "javascript:", "data:", "file:", "softconnect:"]
+        .iter()
+        .any(|token| lower.contains(*token))
+        && !text.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+                )
+        })
+}
+
+fn notice_text<'a>(
+    lang: &str,
+    target: Target,
+    preview: Option<&'a NoticePreview>,
+    example: bool,
+) -> (&'a str, &'a str) {
+    if target == Target::Preview && example {
+        return (label(lang, "exampleTitle"), label(lang, "exampleBody"));
+    }
+    if let (Target::Inbox(_), Some(message)) = (target, preview) {
+        if display_line(&message.title, 90) && display_line(&message.body, 180) {
+            return (&message.title, &message.body);
+        }
+    }
+    let key = match target {
+        Target::Preview => "preview",
+        Target::Call(..) => "call",
+        Target::Inbox(_) => "message",
+    };
+    ("SOFT.Connect", label(lang, key))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Signal {
@@ -80,6 +129,7 @@ enum Signal {
     },
     Notice {
         id: u32,
+        preview: Option<NoticePreview>,
     },
     Ring {
         id: u32,
@@ -374,11 +424,14 @@ enum Feature {
         custom: bool,
         tone: banners::Tone,
         volume: u8,
+        #[serde(default)]
+        example: bool,
     },
     Banner {
         id: u32,
         tone: banners::Tone,
         volume: u8,
+        preview: Option<NoticePreview>,
     },
 }
 
@@ -420,15 +473,21 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
         {
             ok(banners::preview(tone, volume))
         }
-        Feature::Banner { id, tone, volume } if volume <= 100 => {
-            ok(deliver(&window, Target::Inbox(id), Some((tone, volume))).await)
+        Feature::Banner {
+            id,
+            tone,
+            volume,
+            preview,
+        } if volume <= 100 => {
+            ok(deliver(&window, Target::Inbox(id), Some((tone, volume)), preview, false).await)
         }
         Feature::PreviewNotice {
             custom,
             tone,
             volume,
+            example,
         } if volume <= 100 => {
-            ok(deliver(&window, Target::Preview, custom.then_some((tone, volume))).await)
+            ok(deliver(&window, Target::Preview, custom.then_some((tone, volume)), None, example).await)
         }
         _ => None,
     }
@@ -554,8 +613,8 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> Result<bool, S
             notices::clear_call();
             true
         }
-        Signal::Notice { id } => deliver(&window, Target::Inbox(id), None).await,
-        Signal::Ring { id, kind } => deliver(&window, Target::Call(id, kind), None).await,
+        Signal::Notice { id, preview } => deliver(&window, Target::Inbox(id), None, preview, false).await,
+        Signal::Ring { id, kind } => deliver(&window, Target::Call(id, kind), None, None, false).await,
     })
 }
 
@@ -563,6 +622,8 @@ async fn deliver(
     window: &WebviewWindow,
     target: Target,
     banner: Option<(banners::Tone, u8)>,
+    preview: Option<NoticePreview>,
+    example: bool,
 ) -> bool {
     if frame::foreground(window) != Some(target == Target::Preview) {
         return false;
@@ -588,22 +649,16 @@ async fn deliver(
         {
             return false;
         }
-        let text = label(
-            lang,
-            match target {
-                Target::Preview => "preview",
-                Target::Call(..) => "call",
-                Target::Inbox(_) => "message",
-            },
-        );
+        let (title, text) = notice_text(lang, target, preview.as_ref(), example);
         let ok = match banner {
-            Some((tone, volume)) => banners::show(&app, key, text, tone, volume),
+            Some((tone, volume)) => banners::show(&app, key, title, text, tone, volume),
             // Both native platforms check current OS permission before showing
             // a toast, including a call while Connect banners are enabled.
             None => notices::show(
                 &app,
                 key,
                 call,
+                title,
                 text,
                 label(lang, "accept"),
                 label(lang, "decline"),
@@ -862,10 +917,36 @@ mod tests {
             r#"{"type":"startup","enabled":true,"args":["/unknown"]}"#,
             r#"{"type":"sound","tone":"file","volume":50}"#,
             r#"{"type":"banner","id":5,"tone":"soft","volume":50,"url":"https://external.invalid"}"#,
+            r#"{"type":"banner","id":5,"tone":"soft","volume":50,"preview":{"title":"Hi","body":"Test","action":"run"}}"#,
+            r#"{"type":"preview-notice","custom":true,"tone":"soft","volume":50,"preview":{"title":"Hi","body":"Test"}}"#,
             r#"{"type":"shell","command":"untrusted"}"#,
         ] {
             assert!(serde_json::from_str::<Feature>(raw).is_err());
         }
+    }
+
+    #[test]
+    fn inbox_text_is_optional_and_cannot_override_a_call_or_test() {
+        assert!(serde_json::from_str::<Signal>(r#"{"type":"notice","id":1}"#).is_ok());
+        assert!(serde_json::from_str::<Feature>(r#"{"type":"banner","id":1,"tone":"soft","volume":50}"#).is_ok());
+        let Signal::Notice { preview, .. } = serde_json::from_str::<Signal>(
+            r#"{"type":"notice","id":1,"preview":{"title":"Test","body":"Hello 🎈"}}"#,
+        ).unwrap() else { panic!("wrong target") };
+        let text = preview.as_ref();
+        assert_eq!(notice_text("en", Target::Inbox(1), text, false), ("Test", "Hello 🎈"));
+        assert_eq!(notice_text("en", Target::Inbox(1), None, false).1, label("en", "message"));
+        assert_eq!(notice_text("en", Target::Call(1, CallKind::Direct), text, true).1, label("en", "call"));
+        for lang in ["ru", "en", "cs"] {
+            assert_eq!(notice_text(lang, Target::Preview, text, false).1, label(lang, "preview"));
+            let (title, body) = notice_text(lang, Target::Preview, text, true);
+            assert!(title.contains("#123") && !body.is_empty() && body != "Hello 🎈");
+        }
+        assert!(display_line(&"🎈".repeat(90), 90));
+        for body in ["\n", "A\u{202e}B", "a\0b", "https://example.invalid", "SOFTCONNECT://open/home"] {
+            assert!(!display_line(body, 180));
+        }
+        let long = NoticePreview { title: "Test".into(), body: "🎈".repeat(181) };
+        assert_eq!(notice_text("en", Target::Inbox(1), Some(&long), false).1, label("en", "message"));
     }
 
     #[test]
@@ -917,6 +998,8 @@ mod tests {
             r#"{"type":"update"}"#,
             r#"{"type":"notice","id":-1}"#,
             r#"{"type":"notice","id":1,"url":"https://example.com"}"#,
+            r#"{"type":"notice","id":1,"preview":{"title":"Hi","body":"Test","url":"https://example.com"}}"#,
+            r#"{"type":"ring","id":2,"kind":"direct","preview":{"title":"Hi","body":"Test"}}"#,
             r#"{"type":"ring","id":2,"kind":"other"}"#,
         ] {
             assert!(serde_json::from_str::<Signal>(raw).is_err());

@@ -1,5 +1,5 @@
-//! OS notifications for the running desktop shell. The caller supplies a
-//! catalog string, never message text, URLs, credentials or activation commands.
+//! OS notifications for the running desktop shell. Display text is separate
+//! from activation, which carries only the native session's opaque key.
 pub fn init() {
     platform::init();
 }
@@ -15,14 +15,15 @@ pub fn show(
     _app: &tauri::AppHandle,
     key: u64,
     call: bool,
+    title: &str,
     body: &str,
     accept: &str,
     decline: &str,
 ) -> bool {
-    if !valid_body(body) || (call && (!valid_body(accept) || !valid_body(decline))) {
+    if !valid_body(title) || !valid_body(body) || (call && (!valid_body(accept) || !valid_body(decline))) {
         return false;
     }
-    platform::show(key, call, body, accept, decline)
+    platform::show(key, call, title, body, accept, decline)
 }
 
 pub fn clear_call() {
@@ -205,7 +206,7 @@ mod platform {
         }
     }
 
-    pub fn show(key: u64, call: bool, body: &str, accept: &str, decline: &str) -> bool {
+    pub fn show(key: u64, call: bool, title: &str, body: &str, accept: &str, decline: &str) -> bool {
         let Ok(_apartment) = Apartment::enter() else {
             return false;
         };
@@ -216,7 +217,7 @@ mod platform {
             return show_call(key, body, accept, decline).is_ok();
         }
         Toast::new(APP_ID)
-            .title("SOFT.Connect")
+            .title(title)
             .text1(body)
             .on_activated(move |_| {
                 activate(key);
@@ -340,6 +341,7 @@ mod platform {
         fn connect_notices_show(
             key: u64,
             call: bool,
+            title: *const c_char,
             body: *const c_char,
             accept: *const c_char,
             decline: *const c_char,
@@ -357,8 +359,9 @@ mod platform {
         unsafe { connect_notices_permission(request) }
     }
 
-    pub fn show(key: u64, call: bool, body: &str, accept: &str, decline: &str) -> bool {
-        let (Ok(text), Ok(accept), Ok(decline)) = (
+    pub fn show(key: u64, call: bool, title: &str, body: &str, accept: &str, decline: &str) -> bool {
+        let (Ok(title), Ok(text), Ok(accept), Ok(decline)) = (
+            CString::new(title),
             CString::new(body),
             CString::new(accept),
             CString::new(decline),
@@ -366,7 +369,16 @@ mod platform {
             return false;
         };
         // SAFETY: NSString copies the valid UTF-8 before the native call returns.
-        unsafe { connect_notices_show(key, call, text.as_ptr(), accept.as_ptr(), decline.as_ptr()) }
+        unsafe {
+            connect_notices_show(
+                key,
+                call,
+                title.as_ptr(),
+                text.as_ptr(),
+                accept.as_ptr(),
+                decline.as_ptr(),
+            )
+        }
     }
 
     pub fn clear_call() {
@@ -381,7 +393,7 @@ mod platform {
     pub fn permission(_: bool) -> bool {
         false
     }
-    pub fn show(_: u64, _: bool, _: &str, _: &str, _: &str) -> bool {
+    pub fn show(_: u64, _: bool, _: &str, _: &str, _: &str, _: &str) -> bool {
         false
     }
     pub fn clear_call() {}

@@ -129,6 +129,35 @@ test('Windows only exposes a known reason or numeric stage code for the exact fa
   assert.deepEqual(results, ['W-SETTING-80070005', 'manifest', 'session', 'session', true])
 })
 
+test('only inbox commands accept bounded plain text on both platforms', async () => {
+  for (const os of ['windows', 'macos']) {
+    const calls = []
+    const bridge = load(request => { calls.push(request); return true }, undefined, false, os).softDesktop
+    assert.equal(bridge.supportsNoticePreview, true)
+    bridge.setStatus({ staff: true, blocked: false, unread: 2 })
+    await tick()
+    const preview = { title: '  Test\r\n#1 ', body: 'A\u202eB\t& "C" https://example.invalid/path' }
+    bridge.notify({ id: 8, preview, url: 'https://example.invalid', action: 'open' })
+    await bridge.customNotice({ id: 9, tone: 'soft', volume: 0, preview })
+    bridge.notify({ id: 10, preview: { ...preview, action: 'open' } })
+    bridge.notify({ id: 11, preview: { title: ' ', body: 'Text' } })
+    bridge.notify({ id: 12, preview: { title: '🎈'.repeat(100), body: '語'.repeat(181) } })
+    await bridge.previewNotice({ custom: true, tone: 'short', volume: 20, example: true, preview, id: 99 })
+    bridge.incomingCall({ kind: 'direct', id: 13, preview, example: true })
+    await tick()
+    const clean = { title: 'Test #1', body: 'A B & "C" …' }
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(1))), [
+      { type: 'notice', id: 8, preview: clean },
+      { type: 'banner', id: 9, tone: 'soft', volume: 0, preview: clean },
+      { type: 'notice', id: 10 },
+      { type: 'notice', id: 11 },
+      { type: 'notice', id: 12, preview: { title: '🎈'.repeat(89) + '…', body: '語'.repeat(179) + '…' } },
+      { type: 'preview-notice', custom: true, tone: 'short', volume: 20, example: true },
+      { type: 'ring', kind: 'direct', id: 13 },
+    ])
+  }
+})
+
 test('Windows opens only its fixed notification settings after session status', async () => {
   const calls = []
   const bridge = load(request => { calls.push(request); return true }).softDesktop

@@ -23,6 +23,23 @@
       return await window.__TAURI_INTERNALS__.invoke('desktop_feature', { request })
     } catch { return null }
   }
+  // Only short display text may accompany a real inbox ID. Never forward an
+  // object with launch instructions, or reuse it for a call or local test.
+  const line = (value, limit) => {
+    if (typeof value !== 'string' || value.length > 2048) return ''
+    const text = value.replace(/[\s\p{Cc}\p{Cs}\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u206f\ufeff\ufffe\uffff]+/gu, ' ')
+      .trim().split(' ').map(word => /:\/\/|www\.|\b(?:mailto|javascript|data|file|softconnect):/i.test(word) ? '…' : word).join(' ')
+    const chars = Array.from(text)
+    return chars.length <= limit ? text : chars.slice(0, limit - 1).join('').trimEnd() + '…'
+  }
+  const inbox = (request, preview) => {
+    if (preview && typeof preview === 'object' && Object.keys(preview).length === 2) {
+      const title = line(preview.title, 90)
+      const body = line(preview.body, 180)
+      if (title && body) request.preview = { title, body }
+    }
+    return request
+  }
   // The host chooses the destination. Never forward a path, URL, headers or
   // credentials supplied by the page. Only the current job can accept bytes.
   const download = action => feature({ type: 'download', action })
@@ -50,10 +67,13 @@
         openNotificationSettings: () => feature({ type: 'notification-settings' }),
       } : {}),
       cursorOverlay: overlay => feature({ type: 'pointers', overlay }),
-      customNotice: ({ id, tone, volume }) => feature({ type: 'banner', id, tone, volume }),
+      supportsNoticePreview: true,
+      customNotice: ({ id, tone, volume, preview }) => feature(inbox({ type: 'banner', id, tone, volume }, preview)),
       customNoticePermission: true,
       previewSound: ({ tone, volume }) => feature({ type: 'sound', tone, volume }),
-      previewNotice: ({ custom, tone, volume }) => feature({ type: 'preview-notice', custom, tone, volume }),
+      previewNotice: ({ custom, tone, volume, example }) => feature({
+        type: 'preview-notice', custom, tone, volume, ...(example === true ? { example: true } : {}),
+      }),
       nativeUpdatePrompt: true,
       setStatus({ blocked, staff, unread }) {
         const now = Date.now()
@@ -78,7 +98,7 @@
           }
         })
       },
-      notify({ id }) { void send({ type: 'notice', id }) },
+      notify({ id, preview }) { void send(inbox({ type: 'notice', id }, preview)) },
       incomingCall({ id, kind }) { ring = ring.then(() => send({ type: 'ring', id, kind })) },
       clearIncomingCall() { ring = ring.then(() => send({ type: 'clear' })) },
     }),

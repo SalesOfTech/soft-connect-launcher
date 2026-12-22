@@ -1,5 +1,5 @@
-//! Optional local banners. Only an opaque key ever leaves the main session.
-//! The offline view receives a fixed catalog string and has no IPC capabilities.
+//! The offline view has no IPC capabilities. It receives only display text,
+//! with activation and dismissal resolved by the host using an opaque key.
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -91,7 +91,7 @@ fn reveal(view: &tauri::WebviewWindow, _key: u64) -> Result<(), &'static str> {
 
 // Called on the delivery worker, never on the event loop. Building a hidden
 // WebView is not proof that its local document loaded or the window appeared.
-pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume: u8) -> bool {
+pub fn show(app: &AppHandle, key: u64, title: &str, message: &str, tone: Tone, volume: u8) -> bool {
     let Some(main) = app.get_webview_window("main") else {
         return false;
     };
@@ -105,11 +105,13 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
     };
     let area = monitor.work_area();
     let scale = monitor.scale_factor();
-    let x = (f64::from(area.position.x) + f64::from(area.size.width)) / scale - 342.;
+    let expanded = title != "SOFT.Connect" || message.chars().count() > 42;
+    let (width, height) = if expanded { (384., 108.) } else { (326., 84.) };
+    let x = (f64::from(area.position.x) + f64::from(area.size.width)) / scale - width - 16.;
     let y = if cfg!(target_os = "macos") {
         f64::from(area.position.y) / scale + 16.
     } else {
-        (f64::from(area.position.y) + f64::from(area.size.height)) / scale - 100.
+        (f64::from(area.position.y) + f64::from(area.size.height)) / scale - height - 16.
     };
     let previous = {
         let state = app.state::<crate::Shell>();
@@ -130,7 +132,7 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
         WebviewUrl::App("notice.html".into()),
     )
     .title("SOFT.Connect")
-    .inner_size(326., 84.)
+    .inner_size(width, height)
     .position(x, y)
     .decorations(false)
     .always_on_top(true)
@@ -174,10 +176,15 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
         return false;
     };
     let (painted, text_ready) = mpsc::sync_channel(1);
+    // Both strings are JSON literals and assigned as plain text in the local
+    // document. Do not put them in the URL, native window title or attributes.
+    let title = serde_json::Value::String(title.into());
     let body = serde_json::Value::String(message.into());
     let script = format!(
-        "(() => {{ const label = document.querySelector('strong'); if (!label) return 0; \
-         label.textContent = {body}; return label.offsetWidth > 0 ? 1 : 0; }})()"
+        "(() => {{ const heading = document.querySelector('small'), label = document.querySelector('strong'); \
+         if (!heading || !label) return 0; document.body.classList.toggle('expanded', {expanded}); \
+         heading.textContent = {title}; label.textContent = {body}; \
+         return heading.offsetWidth > 0 && label.offsetWidth > 0 ? 1 : 0; }})()"
     );
     let display = || -> Result<(), &'static str> {
         loaded

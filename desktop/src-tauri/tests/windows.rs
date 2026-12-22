@@ -102,7 +102,7 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
             frame::foreground(main) == Some(true)
         });
         assert!(banners::preview(banners::Tone::Chime, 0));
-        assert!(banners::show(app, 3, "Preview", banners::Tone::Chime, 0));
+        assert!(banners::show(app, 3, "SOFT.Connect", "Preview", banners::Tone::Chime, 0));
         assert_eq!(frame::foreground(main), Some(true), "banner stole focus");
         thread::sleep(Duration::from_millis(300));
         assert_eq!(frame::foreground(main), Some(true), "late focus change");
@@ -113,8 +113,16 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
     wait_for("main window did not hide", || !main.is_visible().unwrap());
     assert_eq!(frame::foreground(main), Some(false));
 
-    assert!(banners::show(app, 1, "Preview", banners::Tone::Soft, 0));
+    assert!(banners::show(app, 1, "Team & <update>", "Test: \"OK\" 🎉", banners::Tone::Soft, 0));
     let notice = app.get_webview_window("notice-1").expect("missing banner");
+    let (checked, result) = mpsc::sync_channel(1);
+    notice.eval_with_callback(
+        r#"(() => document.querySelector('small').textContent === 'Team & <update>' &&
+         document.querySelector('strong').textContent === 'Test: "OK" 🎉' &&
+         document.querySelectorAll('a').length === 2 && !document.querySelector('update') ? 1 : 0)()"#,
+        move |value| { let _ = checked.try_send(value); },
+    ).unwrap();
+    assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), "1");
     assert!(notice.is_visible().unwrap());
     assert!(!notice.is_decorated().unwrap());
     assert!(!main.is_visible().unwrap());
@@ -125,7 +133,7 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
 
     // Keep key 2 pending so this rejection depends on session freshness.
     app.state::<Shell>().0.lock().unwrap().fresh = false;
-    assert!(!banners::show(app, 2, "Preview", banners::Tone::Soft, 0));
+    assert!(!banners::show(app, 2, "SOFT.Connect", "Preview", banners::Tone::Soft, 0));
     assert!(app.get_webview_window("notice-2").is_none());
 }
 
