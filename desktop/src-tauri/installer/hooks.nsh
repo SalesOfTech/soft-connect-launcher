@@ -52,7 +52,10 @@ Var ConnectNext
   Function ConnectCheckClean
     IfFileExists "$INSTDIR" existing
     ReadRegStr $ConnectCheck SHCTX "${MANUPRODUCTKEY}" ""
-    StrCmp $ConnectCheck "" 0 existing
+    ; A previous removal can retain only the user's default directory.
+    ; A different path must continue through the standard wizard.
+    StrCmp $ConnectCheck "" +2
+    StrCmp $ConnectCheck "$INSTDIR" 0 existing
     ReadRegStr $ConnectCheck SHCTX "${UNINSTKEY}" ""
     StrCmp $ConnectCheck "" 0 existing
     ReadRegStr $ConnectCheck SHCTX "${UNINSTKEY}" "UninstallString"

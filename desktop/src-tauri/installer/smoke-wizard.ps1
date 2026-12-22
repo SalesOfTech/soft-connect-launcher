@@ -60,14 +60,19 @@ try {
         } finally { $process.Dispose() }
     }
 } finally {
-    # WebView2 may hold its temporary profile briefly after the helper exits.
-    for ($retry = 0; $retry -le 20; $retry++) {
+    # Native fallback may return before the helper finishes closing WebView2.
+    # Let the helper clean its own profile before removing the fixture tree.
+    for ($retry = 0; $retry -lt 60; $retry++) {
+        if (!(Get-ChildItem -LiteralPath $root -Directory -Filter 'connect-prompt-*')) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    for ($retry = 0; $retry -le 60; $retry++) {
         if (!(Test-Path -LiteralPath $root)) { break }
         try {
             Remove-Item -LiteralPath $root -Recurse -Force
             break
         } catch {
-            if ($retry -ge 20) { throw }
+            if ($retry -ge 60) { throw }
             Start-Sleep -Milliseconds 250
         }
     }

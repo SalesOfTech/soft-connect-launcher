@@ -51,6 +51,7 @@ try {
             46 = 'renderer process'
             47 = 'unexpected navigation'
             48 = 'failed navigation'
+            49 = 'temporary profile still locked after WebView2 shutdown'
         }
         $stage = $stages[$check.ExitCode]
         throw "Connect setup prompt self-test failed ($($check.ExitCode)) $stage"

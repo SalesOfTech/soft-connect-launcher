@@ -4,7 +4,7 @@ use std::io::{BufRead, Read, Write};
 use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
-use windows::core::{w, Interface, Owned, Result, HRESULT, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, Interface, Result, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
@@ -12,7 +12,6 @@ use windows::Win32::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         LibraryLoader::GetModuleHandleW,
-        Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     },
     UI::{HiDpi::*, Shell::SHCreateMemStream, WindowsAndMessaging::*},
 };
@@ -47,6 +46,7 @@ enum Stage {
     Renderer = 46,
     UnexpectedNavigation = 47,
     NavigationFailed = 48,
+    ProfileCleanup = 49,
 }
 
 // This one-shot helper owns one STA. WM_TIMER and all WebView2 callbacks
@@ -400,21 +400,54 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, mode: Mode) -> Result
             }
         }
     };
-    if let Some(controller) = saved.borrow_mut().take() {
-        let mut pid = 0;
-        let _ = controller
-            .CoreWebView2()
-            .and_then(|web| web.BrowserProcessId(&mut pid));
-        let browser = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
-            .ok()
-            .map(|p| Owned::new(p));
-        let _ = controller.Close();
-        drop(controller);
-        if let Some(browser) = browser {
-            let _ = WaitForSingleObject(*browser, 1500);
-        }
+    let _ = KillTimer(Some(hwnd), STARTUP);
+    let _ = KillTimer(Some(hwnd), POLL);
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    let controller = saved.borrow_mut().take();
+    if let Some(controller) = controller {
+        close_browser(controller);
     }
     Ok(result)
+}
+
+// BrowserProcessExited is issued after the child processes release the
+// profile. Blocking the STA on the browser handle can prevent that shutdown.
+unsafe fn close_browser(controller: ICoreWebView2Controller) {
+    let exited = Rc::new(Cell::new(false));
+    let signal = exited.clone();
+    let mut token = 0;
+    let environment = controller
+        .CoreWebView2()
+        .and_then(|web| web.cast::<ICoreWebView2_2>())
+        .and_then(|web| web.Environment())
+        .and_then(|env| env.cast::<ICoreWebView2Environment5>())
+        .and_then(|env| {
+            env.add_BrowserProcessExited(
+                &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+                    signal.set(true);
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            Ok(env)
+        });
+    let _ = controller.Close();
+    drop(controller);
+    if let Ok(env) = environment {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut msg = MSG::default();
+        while !exited.get() && std::time::Instant::now() < deadline {
+            if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message != WM_QUIT {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            } else {
+                let _ = MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+        let _ = env.remove_BrowserProcessExited(token);
+    }
 }
 
 pub fn show(content: String, mode: Mode) -> i32 {
@@ -477,6 +510,14 @@ fn start(content: String, mode: Mode) -> i32 {
             result
         }
     };
-    let _ = std::fs::remove_dir_all(path);
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(&path).is_ok() || !path.exists() {
+            return code;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if code == 0 && mode == Mode::Check {
+        return Stage::ProfileCleanup as i32;
+    }
     code
 }
