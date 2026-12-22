@@ -67,7 +67,21 @@ struct Session {
     bool install = false;
     bool waiting = false;
     bool subclassed = false;
+#ifdef CONNECT_WIZARD_TEST
+    int failure = 83; // No active session at Finish.
+#endif
 } app;
+
+// Keep the first failed stage across timer teardown until the smoke harness
+// calls Finish. Production only returns the native wizard fallback.
+bool failStage(int code) {
+#ifdef CONNECT_WIZARD_TEST
+    if (app.failure == 83) app.failure = code;
+#else
+    (void)code;
+#endif
+    return false;
+}
 
 const UINT_PTR timerId = reinterpret_cast<UINT_PTR>(&app);
 LRESULT CALLBACK wizardProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -241,22 +255,39 @@ bool trackExpired() {
 
 bool trackProgress() {
     DWORD pending = 0;
-    if (!running() || !PeekNamedPipe(app.output.value, nullptr, 0, nullptr, &pending, nullptr)
-        || pending != 0) return false;
-    if (!app.progress) return !trackExpired();
-    if (!validProgress(app.progress)) return false;
+    if (!running()) return failStage(88);
+    if (!PeekNamedPipe(app.output.value, nullptr, 0, nullptr, &pending, nullptr)) return failStage(89);
+    if (pending) return failStage(90);
+    if (!app.progress) return !trackExpired() || failStage(84);
+    if (!validProgress(app.progress)) return failStage(86);
     PBRANGE range{};
     SendMessageW(app.progress, PBM_GETRANGE, 0, reinterpret_cast<LPARAM>(&range));
     const LONGLONG pos = SendMessageW(app.progress, PBM_GETPOS, 0, 0);
-    if (range.iHigh <= range.iLow || pos < range.iLow || pos > range.iHigh) return false;
+    if (range.iHigh <= range.iLow || pos < range.iLow || pos > range.iHigh) return failStage(87);
     const LONGLONG span = static_cast<LONGLONG>(range.iHigh) - range.iLow;
     const int percent = pos == range.iHigh ? 99 : static_cast<int>((pos - range.iLow) * 100 / span);
     // A nonblocking pipe and at most 100 messages, even if the native bar resets.
     if (percent <= app.last) return true;
     app.last = percent;
     char line[16]{};
-    return SUCCEEDED(StringCchPrintfA(line, ARRAYSIZE(line), "progress %d\n", percent))
-        && sendLine(line);
+    if (FAILED(StringCchPrintfA(line, ARRAYSIZE(line), "progress %d\n", percent))
+        || !sendLine(line)) return failStage(91);
+    return true;
+}
+
+bool finishChoice(Line& line) {
+    DWORD pending = 0;
+    if (trackExpired()) return failStage(84);
+    if (!running()) return failStage(92);
+    if (!PeekNamedPipe(app.output.value, nullptr, 0, nullptr, &pending, nullptr)) return failStage(93);
+    if (pending) return failStage(94);
+    if (!sendLine("done\n")) return failStage(95);
+    const ULONGLONG deadline = GetTickCount64() + 10000;
+    if (!receive(line, deadline)) return failStage(GetTickCount64() >= deadline ? 96 : 97);
+    if (strcmp(line, "shown")) return failStage(98);
+    if (!receive(line) || (strcmp(line, "close") && (!app.install || strcmp(line, "launch"))))
+        return failStage(99);
+    return true;
 }
 
 LRESULT CALLBACK wizardProc(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
@@ -307,6 +338,9 @@ NSIS_EXPORT Start(HWND owner, int capacity, wchar_t*, Entry** stack, void*) {
         return;
     }
     app.waiting = true;
+#ifdef CONNECT_WIZARD_TEST
+    app.failure = 83;
+#endif
     const wchar_t* result = begin(owner, action, language);
     if (wcscmp(result, L"proceed")) reset(true, !wcscmp(result, L"cancel"));
     app.waiting = false;
@@ -317,10 +351,17 @@ NSIS_EXPORT Track(HWND owner, int, wchar_t*, Entry** stack, void*) {
     wchar_t value[32]{};
     const bool supplied = pop(stack, value);
     if (app.waiting || !app.subclassed || app.owner != owner) return;
-    if (trackExpired()) return reset(true);
+    if (trackExpired()) {
+        failStage(84);
+        return reset(true);
+    }
     wchar_t* end = nullptr;
     app.progress = reinterpret_cast<HWND>(wcstoul(value, &end, 0));
-    if (!supplied || !end || *end || !app.progress || !trackProgress()) reset(true);
+    if (!supplied || !end || *end || !app.progress) {
+        failStage(85);
+        return reset(true);
+    }
+    if (!trackProgress()) reset(true);
 }
 
 NSIS_EXPORT Finish(HWND owner, int capacity, wchar_t*, Entry** stack, void*) {
@@ -329,18 +370,17 @@ NSIS_EXPORT Finish(HWND owner, int capacity, wchar_t*, Entry** stack, void*) {
         app.waiting = true;
         KillTimer(owner, timerId);
         Line line{};
-        DWORD pending = 0;
-        if (!trackExpired() && running()
-            && PeekNamedPipe(app.output.value, nullptr, 0, nullptr, &pending, nullptr)
-            && pending == 0 && sendLine("done\n")
-            && receive(line, GetTickCount64() + 10000) && !strcmp(line, "shown") && receive(line)) {
-            if (!strcmp(line, "close")) result = L"close";
-            if (app.install && !strcmp(line, "launch")) result = L"launch";
-        }
+        if (finishChoice(line)) result = !strcmp(line, "close") ? L"close" : L"launch";
         const bool fallback = !wcscmp(result, L"native");
         reset(fallback, !fallback);
         app.waiting = false;
     }
+#ifdef CONNECT_WIZARD_TEST
+    wchar_t diagnostic[4]{};
+    if (!wcscmp(result, L"native") &&
+        SUCCEEDED(StringCchPrintfW(diagnostic, ARRAYSIZE(diagnostic), L"%d", app.failure)))
+        result = diagnostic;
+#endif
     push(stack, capacity, result);
 }
 

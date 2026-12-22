@@ -89,6 +89,12 @@ Function SmokeFinish
   Wizard::Stop /NOUNLOAD
   StrCmp $0 "close" closed
     SetErrorLevel 82
+    IntCmp $0 83 diagnostic failed diagnostic
+  diagnostic:
+    IntCmp $0 99 confirmed confirmed failed
+  confirmed:
+    SetErrorLevel $0
+  failed:
     Quit
   closed:
     SetErrorLevel 41

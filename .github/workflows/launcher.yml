@@ -126,6 +126,7 @@ jobs:
         run: |
           $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
           & ./src-tauri/installer/build.ps1 -Target $env:TARGET
+          & ./src-tauri/installer/smoke-wizard.ps1
       - name: Test the locked native application
         env:
           BUILD_MODE: ${{ inputs.mode }}
@@ -191,7 +192,6 @@ jobs:
           if ((Get-AuthenticodeSignature -LiteralPath $files[0].FullName).Status -ne 'NotSigned') {
             throw 'Unexpected installer signature'
           }
-          & ./src-tauri/installer/smoke-wizard.ps1
           & ./src-tauri/installer/smoke-package.ps1 -Installer $files[0].FullName -Binary (Resolve-Path "src-tauri/target/$env:TARGET/release/soft-connect.exe").Path
           $null = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/packages"
           Copy-Item -LiteralPath $files[0].FullName -Destination "$env:RUNNER_TEMP/packages/soft-connect-$env:TARGET-setup.exe"
