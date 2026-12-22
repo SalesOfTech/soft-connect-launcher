@@ -75,9 +75,17 @@ fn display_line(text: &str, limit: usize) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    !["://", "www.", "mailto:", "javascript:", "data:", "file:", "softconnect:"]
-        .iter()
-        .any(|token| lower.contains(*token))
+    // Match the ASCII word boundary in bridge.js. "Profile:" and "Metadata:"
+    // are ordinary words, while "(file:...)" still starts a scheme.
+    !lower.contains("://")
+        && !lower.contains("www.")
+        && !["mailto:", "javascript:", "data:", "file:", "softconnect:"]
+            .iter()
+            .any(|token| {
+                lower.match_indices(*token).any(|(i, _)| {
+                    i == 0 || !matches!(lower.as_bytes()[i - 1], b'a'..=b'z' | b'0'..=b'9' | b'_')
+                })
+            })
         && !text.chars().any(|c| {
             c.is_control()
                 || matches!(
@@ -942,7 +950,11 @@ mod tests {
             assert!(title.contains("#123") && !body.is_empty() && body != "Hello 🎈");
         }
         assert!(display_line(&"🎈".repeat(90), 90));
-        for body in ["\n", "A\u{202e}B", "a\0b", "https://example.invalid", "SOFTCONNECT://open/home"] {
+        assert!(display_line("Profile: update Metadata: ready", 180));
+        for body in [
+            "\n", "A\u{202e}B", "a\0b", "https://example.invalid", "SOFTCONNECT://open/home",
+            "text (File:local)", "Data:text/plain,x", "Profile: file:local", "MailTo:me",
+        ] {
             assert!(!display_line(body, 180));
         }
         let long = NoticePreview { title: "Test".into(), body: "🎈".repeat(181) };
