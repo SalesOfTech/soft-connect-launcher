@@ -381,6 +381,9 @@ enum Feature {
     #[cfg(windows)]
     #[serde(rename = "notification-settings")]
     NotificationSettings {},
+    #[cfg(windows)]
+    #[serde(rename = "notification-status")]
+    NotificationStatus {},
     Pointers {
         overlay: pointers::Overlay,
     },
@@ -416,7 +419,7 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
     match request {
         Feature::Download { action } => downloads::handle(window, action).await,
         Feature::Startup { enabled } => {
-            if enabled.is_some() && !window.is_focused().unwrap_or(false) {
+            if enabled.is_some() && frame::foreground(&window) != Some(true) {
                 return None;
             }
             launch::autostart(app, enabled)
@@ -430,14 +433,19 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
                 .ok()
         }
         #[cfg(windows)]
-        Feature::NotificationSettings {}
-            if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) =>
-        {
+        Feature::NotificationSettings {} if frame::foreground(&window) == Some(true) => {
             ok(tauri_plugin_opener::open_url("ms-settings:notifications", None::<&str>).is_ok())
+        }
+        #[cfg(windows)]
+        Feature::NotificationStatus {} => {
+            let status = tauri::async_runtime::spawn_blocking(notices::status)
+                .await
+                .ok()?;
+            Some(serde_json::Value::String(status.into()))
         }
         Feature::Pointers { overlay } => ok(pointers::handle(&window, overlay)),
         Feature::Sound { tone, volume }
-            if volume <= 100 && window.is_focused().unwrap_or(false) =>
+            if volume <= 100 && frame::foreground(&window) == Some(true) =>
         {
             ok(banners::preview(tone, volume))
         }
@@ -586,11 +594,7 @@ async fn deliver(
     target: Target,
     banner: Option<(banners::Tone, u8)>,
 ) -> bool {
-    if target == Target::Preview {
-        if !window.is_visible().unwrap_or(false) || !window.is_focused().unwrap_or(false) {
-            return false;
-        }
-    } else if window.is_visible().unwrap_or(true) && window.is_focused().unwrap_or(true) {
+    if frame::foreground(window) != Some(target == Target::Preview) {
         return false;
     }
     let app = window.app_handle().clone();

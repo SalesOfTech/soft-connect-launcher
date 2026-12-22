@@ -1,6 +1,33 @@
 use serde::Deserialize;
 use tauri::WebviewWindow;
 
+// WebView2 can give keyboard focus to a child HWND. The native frame's
+// WM_KILLFOCUS alone does not mean the user switched to a different app.
+pub fn foreground(window: &WebviewWindow) -> Option<bool> {
+    if !window.is_visible().ok()? || window.is_minimized().ok()? {
+        return Some(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetForegroundWindow() -> *mut c_void;
+            fn IsChild(parent: *mut c_void, child: *mut c_void) -> i32;
+        }
+        let frame = window.hwnd().ok()?.0;
+        // Only compare OS handles. Owned dialogs and other top-level windows
+        // in this process must not be able to authorize a main-window action.
+        let active = unsafe { GetForegroundWindow() };
+        if active.is_null() || frame.is_null() {
+            return None;
+        }
+        Some(active == frame || unsafe { IsChild(frame, active) != 0 })
+    }
+    #[cfg(not(windows))]
+    window.is_focused().ok()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {

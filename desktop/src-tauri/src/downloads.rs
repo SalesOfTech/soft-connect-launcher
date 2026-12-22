@@ -473,7 +473,7 @@ pub async fn handle(window: tauri::WebviewWindow, action: Action) -> Option<Valu
         if matches!(action, Action::GetSettings {}) {
             return Some(settings.public(default.as_deref()));
         }
-        if !window.is_visible().unwrap_or(false) || !window.is_focused().unwrap_or(false) {
+        if crate::frame::foreground(&window) != Some(true) {
             return None;
         }
 
@@ -528,10 +528,7 @@ pub async fn handle(window: tauri::WebviewWindow, action: Action) -> Option<Valu
                 if !fresh() {
                     return None;
                 }
-                if folder.is_some()
-                    && (!window.is_visible().unwrap_or(false)
-                        || !window.is_focused().unwrap_or(false))
-                {
+                if folder.is_some() && crate::frame::foreground(&window) != Some(true) {
                     return None;
                 }
                 batch.current()?.begin(&path, size)

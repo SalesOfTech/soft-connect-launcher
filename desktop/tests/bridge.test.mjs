@@ -83,6 +83,28 @@ test('custom delivery is explicit and the previous system request remains the de
   }
 })
 
+test('Windows distinguishes sender errors and ignores an old diagnosis after switching to Connect', async () => {
+  const pending = Promise.withResolvers()
+  let queries = 0
+  const window = load(signal => {
+    if (signal.type === 'notification-status') return ++queries === 1 ? 'policy' : pending.promise
+    return signal.type === 'status' || signal.custom
+  })
+  const results = []
+  window.addEventListener('connect:desktop-permission', event => results.push({ ...event.detail }))
+  const bridge = window.softDesktop
+  bridge.setStatus({ staff: true, blocked: false, unread: 2 })
+  bridge.setNotifications(true, true)
+  await tick()
+  bridge.setNotifications(true, true)
+  await tick()
+  bridge.setNotifications(true, false, true)
+  pending.resolve('app')
+  await tick()
+  assert.equal(queries, 2)
+  assert.deepEqual(results, [{ enabled: false, reason: 'policy' }, { enabled: true }])
+})
+
 test('Windows opens only its fixed notification settings after session status', async () => {
   const calls = []
   const bridge = load(request => { calls.push(request); return true }).softDesktop

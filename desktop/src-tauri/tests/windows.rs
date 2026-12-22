@@ -91,10 +91,25 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
         wait_for("window did not restore", || {
             !main.is_maximized().unwrap() && main.outer_size().unwrap() == original
         });
+        main.set_focus().unwrap();
+        let (focused, result) = mpsc::sync_channel(1);
+        main.eval_with_callback(
+            "(() => { const field = document.body.appendChild(document.createElement('input')); field.focus(); return document.activeElement === field ? 1 : 0 })()",
+            move |value| { let _ = focused.try_send(value); },
+        ).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), "1");
+        wait_for("focused WebView2 child blocked the preview", || {
+            frame::foreground(main) == Some(true)
+        });
+        assert!(banners::preview(banners::Tone::Chime, 0));
+        assert!(banners::show(app, 3, "Preview", banners::Tone::Chime, 0));
+        assert_eq!(frame::foreground(main), Some(true), "banner stole focus");
+        banners::clear(app);
     }
     assert!(!main.is_decorated().unwrap());
     assert!(handle(main, Action::Hide));
     wait_for("main window did not hide", || !main.is_visible().unwrap());
+    assert_eq!(frame::foreground(main), Some(false));
 
     assert!(banners::show(app, 1, "Preview", banners::Tone::Soft, 0));
     let notice = app.get_webview_window("notice-1").expect("missing banner");
@@ -134,7 +149,7 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(Shell(Mutex::new(Session {
             fresh: true,
-            pending: vec![(1, ()), (2, ())],
+            pending: vec![(1, ()), (2, ()), (3, ())],
         })))
         .setup(move |app| {
             #[cfg(target_os = "macos")]

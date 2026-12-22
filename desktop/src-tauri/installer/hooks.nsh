@@ -5,6 +5,55 @@
 Var ConnectWizard
 Var ConnectCheck
 Var ConnectNext
+Var ConnectInstalledVersion
+
+; A shortcut can be absent by choice, or survive an update without its
+; AppUserModelID. Register the unpackaged sender independently of shortcuts.
+!macro NSIS_HOOK_POSTINSTALL
+  SetOutPath "$INSTDIR"
+  File "/oname=soft-connect-notification.png" "${TAURIDIR}\icons\128x128.png"
+  WriteRegExpandStr HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "DisplayName" "${PRODUCTNAME}"
+  WriteRegExpandStr HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "IconUri" "$INSTDIR\soft-connect-notification.png"
+  WriteRegDWORD HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "ShowInSettings" 1
+
+  ; Tauri's shortcut migration only repairs the target. Restore the ID on
+  ; existing links to this executable, without recreating a removed link.
+  !insertmacro ConnectRepairShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  !if "${STARTMENUFOLDER}" != ""
+    !insertmacro ConnectRepairShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  !endif
+  !insertmacro ConnectRepairShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
+!macroend
+
+!macro ConnectRepairShortcut LINK
+  ${If} ${FileExists} "${LINK}"
+    !insertmacro IsShortcutTarget "${LINK}" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro SetLnkAppUserModelId "${LINK}"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; Tauri removes the uninstall key before POSTUNINSTALL runs.
+  ReadRegStr $ConnectInstalledVersion HKCU "${UNINSTKEY}" "DisplayVersion"
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+  ${AndIf} $ConnectInstalledVersion == "${VERSION}"
+    ReadRegStr $ConnectCheck HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "IconUri"
+    ${If} $ConnectCheck == "$INSTDIR\soft-connect-notification.png"
+      DeleteRegValue HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "DisplayName"
+      DeleteRegValue HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "IconUri"
+      DeleteRegValue HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "ShowInSettings"
+      DeleteRegKey /ifempty HKCU "Software\Classes\AppUserModelId\${BUNDLEID}"
+    ${EndIf}
+    Delete "$INSTDIR\soft-connect-notification.png"
+    RMDir "$INSTDIR"
+  ${EndIf}
+!macroend
 
 !macro NSIS_HOOK_PREFINISHPAGE
   !undef MUI_PAGE_CUSTOMFUNCTION_PRE

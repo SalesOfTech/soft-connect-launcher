@@ -7,6 +7,7 @@ The Windows and macOS shell loads the hosted SOFT.Connect interface in a system 
 - Hosts a custom window frame, Windows Jump List, macOS Dock menu and native full screen. On a Mac use the green button or Control + Command + F.
 - Integrates notifications, incoming calls, launch at sign-in, and optional pointer overlays while presenting.
 - Supports app banners independently of system notifications. Calls still respect the operating system's notification settings.
+- On Windows, setup and updates register the per-user sender even when shortcuts are skipped. Uninstall removes this installation's registration and leaves the user's notification choices alone. The Windows preview checks the foreground window, including keyboard focus inside WebView2.
 - Lets the active user test the selected notification style in a focused window. A preview uses fixed local text, has no inbox identifier, and never opens a link.
 - Saves files using a native dialog or a user-selected download folder. A transfer uses a short-lived handle and sequential chunks. The site cannot select a filesystem path or read files from the folder.
 - Accepts allowlisted `softconnect://` routes from the browser. The optional one-time identifier only matches a tab to the navigation and never signs anyone in.

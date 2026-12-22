@@ -154,7 +154,7 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
     );
     let display = || -> Result<(), &'static str> {
         loaded
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(15))
             .map_err(|_| "load")?;
         if !current(app, key) {
             return Err("retired");
@@ -163,15 +163,23 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
             let _ = painted.try_send(result == "1");
         })
         .map_err(|_| "evaluate")?;
-        if text_ready.recv_timeout(Duration::from_secs(2)) != Ok(true) {
+        if text_ready.recv_timeout(Duration::from_secs(5)) != Ok(true) {
             return Err("layout");
         }
         if !current(app, key) {
             return Err("retired");
         }
         view.show().map_err(|_| "show")?;
-        if !view.is_visible().unwrap_or(false) || !current(app, key) {
-            return Err("visibility");
+        // ShowWindow can be queued on the UI thread after show() returns.
+        let start = Instant::now();
+        while !view.is_visible().map_err(|_| "visibility")? {
+            if start.elapsed() >= Duration::from_secs(1) || !current(app, key) {
+                return Err("visibility");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !current(app, key) {
+            return Err("retired");
         }
         Ok(())
     };

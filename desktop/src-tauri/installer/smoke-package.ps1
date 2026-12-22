@@ -29,11 +29,14 @@ $profiles = @("$env:APPDATA\tech.salesof.connect", "$env:LOCALAPPDATA\tech.sales
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SOFT.Connect'
 $protocol = 'HKCU:\Software\Classes\softconnect'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$senderKey = 'HKCU:\Software\Classes\AppUserModelId\tech.salesof.connect'
+$startLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'SOFT.Connect.lnk'
+$desktopLink = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'SOFT.Connect.lnk'
 $existing = $profiles + @(
-    "$env:LOCALAPPDATA\SOFT.Connect", $uninstallKey, $protocol,
+    "$env:LOCALAPPDATA\SOFT.Connect", $uninstallKey, $protocol, $senderKey, $startLink, $desktopLink,
     'HKCU:\Software\salesof\SOFT.Connect', 'HKCU:\Software\SalesOfTech\SOFT.Connect',
     'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SOFT.Connect',
-    'HKLM:\Software\Classes\softconnect'
+    'HKLM:\Software\Classes\softconnect', 'HKLM:\Software\Classes\AppUserModelId\tech.salesof.connect'
 )
 foreach ($path in $existing) {
     if (Test-Path -LiteralPath $path) { throw 'Refusing to touch existing Connect data or registration' }
@@ -65,6 +68,49 @@ $root = Join-Path $env:RUNNER_TEMP "Connect smoke $id"
 $destination = Join-Path $root 'SOFT.Connect'
 $installed = Join-Path $destination 'soft-connect.exe'
 $uninstaller = Join-Path $destination 'uninstall.exe'
+$icon = Join-Path $destination 'soft-connect-notification.png'
+$sourceIcon = Join-Path $PSScriptRoot '..\icons\128x128.png'
+$copy = Join-Path $root 'remove.exe'
+
+function Assert-Sender([bool] $Shortcuts) {
+    $key = Get-Item -LiteralPath $senderKey
+    try {
+        if ($key.GetValue('DisplayName') -cne 'SOFT.Connect' -or
+            $key.GetValue('IconUri') -ne $icon -or
+            $key.GetValueKind('ShowInSettings') -ne 'DWord' -or $key.GetValue('ShowInSettings') -ne 1 -or
+            (Get-FileHash -LiteralPath $icon).Hash -ne (Get-FileHash -LiteralPath $sourceIcon).Hash) {
+            throw 'Notification sender metadata or packaged icon mismatch'
+        }
+    } finally { $key.Close() }
+    foreach ($path in @($startLink, $desktopLink)) {
+        if ((Test-Path -LiteralPath $path -PathType Leaf) -ne $Shortcuts) {
+            throw 'Unexpected shortcut state for the requested install mode'
+        }
+        if ($Shortcuts) {
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+            $folder = (New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($path))
+            $item = $folder.ParseName([IO.Path]::GetFileName($path))
+            if ($link.TargetPath -ne $installed -or $item.ExtendedProperty('System.AppUserModel.ID') -cne 'tech.salesof.connect') {
+                throw 'Shortcut target or notification AppUserModelID mismatch'
+            }
+        }
+    }
+}
+
+function Invoke-Removal {
+    # Run a copy synchronously so NSIS can remove the original without a child-process race.
+    Copy-Item -LiteralPath $uninstaller -Destination $copy -Force
+    Invoke-SilentPackage $copy "/S _?=$destination"
+    foreach ($path in @($installed, $uninstaller, $uninstallKey, $protocol, $senderKey, $icon, $startLink, $desktopLink)) {
+        if (Test-Path -LiteralPath $path) { throw 'Uninstall left application files, shortcuts or registration' }
+    }
+    foreach ($marker in $markers) {
+        if (![IO.File]::Exists($marker) -or [IO.File]::ReadAllText($marker) -cne $id) {
+            throw 'Normal uninstall did not preserve the synthetic profile'
+        }
+    }
+}
+
 $markers = @()
 $null = New-Item -ItemType Directory -Path $root
 try {
@@ -75,7 +121,17 @@ try {
     }
 
     # No restart or user arguments. Never launch the installed application.
+    Invoke-SilentPackage $setup.FullName "/S /D=$destination"
+    Assert-Sender $true
+    # Simulate an older installation with shortcuts but no sender metadata.
+    # Preflight rejects existing registrations and Assert-Sender verified ownership.
+    Remove-Item -LiteralPath $senderKey
+    Invoke-SilentPackage $setup.FullName "/S /UPDATE /D=$destination"
+    Assert-Sender $true
+    Invoke-Removal
+
     Invoke-SilentPackage $setup.FullName "/S /NS /D=$destination"
+    Assert-Sender $false
     # tauri-bundler patches the first bundle marker for NSIS and restores the
     # build output afterwards. Reproduce just that change in memory.
     $expected = [IO.File]::ReadAllBytes($app.FullName)
@@ -94,18 +150,7 @@ try {
         throw 'Per-user protocol registration mismatch'
     }
 
-    # Run a copy synchronously so NSIS can remove the original without a child-process race.
-    $copy = Join-Path $root 'remove.exe'
-    Copy-Item -LiteralPath $uninstaller -Destination $copy
-    Invoke-SilentPackage $copy "/S _?=$destination"
-    foreach ($path in @($installed, $uninstaller, $uninstallKey, $protocol)) {
-        if (Test-Path -LiteralPath $path) { throw 'Uninstall left application files or registration' }
-    }
-    foreach ($marker in $markers) {
-        if (![IO.File]::Exists($marker) -or [IO.File]::ReadAllText($marker) -cne $id) {
-            throw 'Normal uninstall did not preserve the synthetic profile'
-        }
-    }
+    Invoke-Removal
 } finally {
     # Only delete our own markers and empty profile directories. Never purge app data.
     foreach ($marker in $markers) {
@@ -117,4 +162,4 @@ try {
     }
     Remove-Item -LiteralPath $root -Recurse -Force
 }
-Write-Host 'Silent install, binary, protocol registration, uninstall and profile preservation passed'
+Write-Host 'Silent install, update, no-shortcut mode, sender, binary, protocol, uninstall and profile preservation passed'

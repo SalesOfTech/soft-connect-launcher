@@ -63,7 +63,13 @@
           if (generation !== permissionGeneration || (!ready && enabled)) return
           const allowed = await send({ type: 'permission', enabled, request, custom, generation })
           if (enabled && generation === permissionGeneration) {
-            window.dispatchEvent(new CustomEvent('connect:desktop-permission', { detail: { enabled: allowed === true } }))
+            const detail = { enabled: allowed === true }
+            if (!detail.enabled && !custom && window.softDesktop.platform === 'windows-x86_64') {
+              const reason = await feature({ type: 'notification-status' })
+              if (generation !== permissionGeneration) return
+              detail.reason = ['app', 'system', 'policy'].includes(reason) ? reason : 'unavailable'
+            }
+            window.dispatchEvent(new CustomEvent('connect:desktop-permission', { detail }))
           }
         })
       },

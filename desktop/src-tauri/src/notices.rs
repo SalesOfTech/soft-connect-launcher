@@ -8,6 +8,9 @@ pub fn permission(request: bool) -> bool {
     platform::permission(request)
 }
 
+#[cfg(windows)]
+pub use platform::status;
+
 pub fn show(
     _app: &tauri::AppHandle,
     key: u64,
@@ -57,6 +60,10 @@ mod platform {
         UI::Notifications::{
             NotificationSetting, ToastActivatedEventArgs, ToastNotificationManager, ToastNotifier,
         },
+        Win32::{
+            Foundation::RPC_E_CHANGED_MODE,
+            System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+        },
     };
 
     // Must match both the NSIS Start menu shortcut and the Shell identity.
@@ -81,6 +88,29 @@ mod platform {
 
     static CALL: Mutex<Option<ActiveCall>> = Mutex::new(None);
 
+    // Permission and delivery run on independent blocking pool threads. Keep
+    // WinRT initialized until the last notifier operation on this thread.
+    struct Apartment(bool);
+
+    impl Apartment {
+        fn enter() -> Result<Self> {
+            match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+                Ok(()) => Ok(Self(true)),
+                // The WebView UI thread already owns its STA.
+                Err(e) if e.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { RoUninitialize() };
+            }
+        }
+    }
+
     fn notifier() -> Result<ToastNotifier> {
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))
     }
@@ -90,14 +120,32 @@ mod platform {
         clear_call();
     }
 
+    fn setting() -> &'static str {
+        match notifier().and_then(|n| n.Setting()) {
+            Ok(NotificationSetting::Enabled) => "enabled",
+            Ok(NotificationSetting::DisabledForApplication) => "app",
+            Ok(NotificationSetting::DisabledForUser) => "system",
+            Ok(NotificationSetting::DisabledByGroupPolicy) => "policy",
+            _ => "unavailable",
+        }
+    }
+
+    pub fn status() -> &'static str {
+        let Ok(_apartment) = Apartment::enter() else {
+            return "unavailable";
+        };
+        setting()
+    }
+
     pub fn permission(_request: bool) -> bool {
-        notifier()
-            .and_then(|n| n.Setting())
-            .is_ok_and(|s| s == NotificationSetting::Enabled)
+        status() == "enabled"
     }
 
     pub fn show(key: u64, call: bool, body: &str, accept: &str, decline: &str) -> bool {
-        if !permission(false) {
+        let Ok(_apartment) = Apartment::enter() else {
+            return false;
+        };
+        if setting() != "enabled" {
             return false;
         }
         if call {
@@ -200,6 +248,9 @@ mod platform {
     }
 
     pub fn clear_call() {
+        let Ok(_apartment) = Apartment::enter() else {
+            return;
+        };
         let mut active = CALL.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(call), Ok(n)) = (active.take(), notifier()) {
             let _ = n.Hide(&call.toast);

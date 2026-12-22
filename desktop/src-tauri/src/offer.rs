@@ -21,7 +21,7 @@ pub fn if_ready(app: &AppHandle) {
         };
         let updater = handle.state::<Updates>();
         if updater.ready_stamp() != Some(stamp)
-            || !window.is_focused().unwrap_or(false)
+            || crate::frame::foreground(&window) != Some(true)
             || !can_update(&handle)
         {
             return;
