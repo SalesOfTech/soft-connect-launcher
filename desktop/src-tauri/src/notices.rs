@@ -151,6 +151,43 @@ mod platform {
     }
 
     #[test]
+    #[ignore = "only after installation in the disposable Windows package test"]
+    fn installed_sender() {
+        assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+        assert_eq!(std::env::var("GITHUB_REPOSITORY").as_deref(), Ok("SalesOfTech/soft-connect-launcher"));
+        crate::shortcuts::prepare();
+        let _apartment = Apartment::enter().unwrap();
+        let sender = notifier().unwrap();
+        let initial = sender.Setting();
+        println!("Installed WinRT sender setting: {:?}", initial.as_ref().map(|s| s.0).map_err(|e| e.code()));
+        if let Err(reason) = setting(initial) {
+            // Hosted Windows Server images may lack a user notifications
+            // platform. A disabled session cannot validate visible delivery.
+            println!("WinRT unavailable on runner: {reason}");
+            assert!(matches!(reason.as_str(), "policy" | "system" | "app" |
+                "W-SETTING-803E0105" | "W-SETTING-80070422" | "W-SETTING-800706BA" | "W-SETTING-80070424"));
+            return;
+        }
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(h!(r#"<toast><visual><binding template="ToastGeneric"><text>SOFT.Connect</text><text>Installer check</text></binding></visual><audio silent="true"/></toast>"#)).unwrap();
+        let toast = ToastNotification::CreateToastNotification(&doc).unwrap();
+        toast.SetTag(h!("install-test")).unwrap();
+        toast.SetGroup(h!("smoke")).unwrap();
+        sender.Show(&toast).unwrap();
+        println!("Installed WinRT sender Show accepted");
+        std::thread::sleep(Duration::from_millis(1000));
+        let history = ToastNotificationManager::History().unwrap();
+        let id = HSTRING::from(APP_ID);
+        let items = history.GetHistoryWithId(&id).unwrap();
+        let found = (0..items.Size().unwrap()).any(|i| {
+            items.GetAt(i).and_then(|item| item.Tag()).is_ok_and(|tag| tag == "install-test")
+        });
+        println!("WinRT test toast in history: {found}");
+        let _ = sender.Hide(&toast);
+        let _ = history.RemoveGroupedTagWithId(h!("install-test"), h!("smoke"), &id);
+    }
+
+    #[test]
     fn missing_sender_preferences_do_not_block_the_first_toast() {
         use windows::core::{Error, HRESULT};
         assert!(setting(Ok(NotificationSetting::Enabled)).is_ok());
