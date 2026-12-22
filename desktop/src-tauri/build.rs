@@ -1,4 +1,6 @@
 fn main() {
+    println!("cargo:rerun-if-changed=native/downloads.c");
+    println!("cargo:rerun-if-changed=native/downloads.m");
     println!("cargo:rerun-if-changed=updater.pub");
     println!("cargo:rerun-if-changed=native/notices.m");
     println!("cargo:rerun-if-changed=native/shortcuts.m");
@@ -17,6 +19,7 @@ fn main() {
     println!("cargo:rustc-env=CONNECT_UPDATER_PUBLIC_KEY={key}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
+            .file("native/downloads.m")
             .file("native/notices.m")
             .file("native/shortcuts.m")
             .file("native/pointers.m")
@@ -24,11 +27,13 @@ fn main() {
             .flag("-fblocks")
             .compile("connect_notices");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreServices");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=AppKit");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         cc::Build::new()
+            .file("native/downloads.c")
             .file("native/shortcuts.c")
             .file("native/pointers.c")
             .compile("connect_shortcuts");

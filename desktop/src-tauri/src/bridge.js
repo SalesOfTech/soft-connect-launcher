@@ -16,11 +16,23 @@
       return await window.__TAURI_INTERNALS__.invoke('desktop_feature', { request })
     } catch { return null }
   }
+  // The host chooses the destination. Never forward a path, URL, headers or
+  // credentials supplied by the page. Only the current job can accept bytes.
+  const download = action => feature({ type: 'download', action })
+  const downloads = Object.freeze({
+    getSettings: () => download({ type: 'getSettings' }),
+    setMode: mode => download({ type: 'setMode', mode }),
+    begin: ({ name, size }) => download({ type: 'begin', name, size }),
+    write: ({ id, offset, data }) => download({ type: 'write', id, offset, data }),
+    finish: ({ id, size }) => download({ type: 'finish', id, size }),
+    cancel: id => download({ type: 'cancel', id }),
+  })
   let ring = Promise.resolve()
   let lastBeat = Date.now()
   Object.defineProperty(window, 'softDesktop', {
     value: Object.freeze({
       version: 1,
+      downloads,
       linkHandoff: true,
       appVersion: '__CONNECT_VERSION__',
       platform: '__CONNECT_PLATFORM__',

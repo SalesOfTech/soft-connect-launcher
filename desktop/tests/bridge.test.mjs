@@ -94,6 +94,30 @@ test('Windows opens only its fixed notification settings after session status', 
   assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(1))), [{ type: 'notification-settings' }])
 })
 
+test('download requests are typed, session gated and never forward a path or URL', async () => {
+  for (const os of ['windows', 'macos']) {
+    const calls = []
+    const bridge = load(request => { calls.push(request); return true }, undefined, false, os).softDesktop
+    const api = bridge.downloads
+    assert.equal(Object.isFrozen(api), true)
+    assert.equal(await api.getSettings(), null)
+    assert.deepEqual(calls, [])
+    bridge.setStatus({ staff: true, blocked: false, unread: 0 })
+    await api.getSettings()
+    await api.setMode('custom', '/not-forwarded')
+    await api.begin({ name: 'file.txt', size: null, path: '/not-forwarded', url: 'https://other.invalid' })
+    await api.write({ id: '1', offset: 0, data: 'YWJj', path: '/not-forwarded' })
+    await api.finish({ id: '1', size: 3, open: true })
+    await api.cancel('2')
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(1))), [
+      { type: 'getSettings' }, { type: 'setMode', mode: 'custom' },
+      { type: 'begin', name: 'file.txt', size: null },
+      { type: 'write', id: '1', offset: 0, data: 'YWJj' },
+      { type: 'finish', id: '1', size: 3 }, { type: 'cancel', id: '2' },
+    ].map(action => ({ type: 'download', action })))
+  }
+})
+
 test('call dismissal cannot race ahead of delayed banner delivery', async () => {
   const signals = []
   const banner = Promise.withResolvers()

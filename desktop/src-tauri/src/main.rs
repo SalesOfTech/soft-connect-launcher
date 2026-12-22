@@ -3,6 +3,7 @@
 #[cfg(any(windows, test))]
 mod badge;
 mod banners;
+mod downloads;
 mod frame;
 mod launch;
 mod notices;
@@ -213,10 +214,12 @@ impl Session {
 struct Shell(Mutex<Session>);
 
 fn can_update(app: &AppHandle) -> bool {
-    app.state::<Shell>()
-        .0
-        .lock()
-        .is_ok_and(|s| s.fresh() && !s.blocked && s.agent.is_some())
+    !app.state::<downloads::Downloads>().active()
+        && app
+            .state::<Shell>()
+            .0
+            .lock()
+            .is_ok_and(|s| s.fresh() && !s.blocked && s.agent.is_some())
 }
 
 // SessionFingerprintSubscriber binds the session to the WebView's exact
@@ -351,6 +354,9 @@ fn activate(key: u64, action: Option<&str>) {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Feature {
+    Download {
+        action: downloads::Action,
+    },
     Startup {
         enabled: Option<bool>,
     },
@@ -385,6 +391,7 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
     let app = window.app_handle();
     let ok = |value| Some(serde_json::Value::Bool(value));
     match request {
+        Feature::Download { action } => downloads::handle(window, action).await,
         Feature::Startup { enabled } => {
             if enabled.is_some() && !window.is_focused().unwrap_or(false) {
                 return None;
@@ -458,9 +465,12 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
                 (changed, badge_changed)
             };
             if !staff {
+                app.state::<downloads::Downloads>().clear();
                 pointers::clear(app);
                 banners::clear(app);
                 notices::clear_call();
+            } else {
+                app.state::<downloads::Downloads>().expire();
             }
             let updater = app.state::<Updates>();
             if changed {
@@ -727,6 +737,7 @@ fn main() {
         }),
     ))
     .manage(Shell::default())
+    .manage(downloads::Downloads::default())
     .manage(Updates::new(can_update, update_menu))
     .invoke_handler(tauri::generate_handler![desktop_signal, desktop_feature])
     .setup(|app| {
@@ -779,6 +790,7 @@ fn main() {
                         s.generation = 0;
                     }
                     notices::clear_call();
+                    view.state::<downloads::Downloads>().clear();
                     pointers::clear(view.app_handle());
                     banners::clear(view.app_handle());
                 }
@@ -786,6 +798,9 @@ fn main() {
             .build()?;
         let win = window.clone();
         window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                win.state::<downloads::Downloads>().clear();
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = win.hide();
@@ -796,6 +811,9 @@ fn main() {
     .build(tauri::generate_context!())
     .expect("SOFT.Connect desktop startup failed");
     app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            app.state::<downloads::Downloads>().clear();
+        }
         #[cfg(target_os = "macos")]
         if matches!(event, tauri::RunEvent::Reopen { .. }) {
             foreground(app);
