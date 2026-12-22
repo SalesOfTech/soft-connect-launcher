@@ -11,6 +11,7 @@ The Windows and macOS shell loads the hosted SOFT.Connect interface in a system 
 - Accepts allowlisted `softconnect://` routes from the browser. The optional one-time identifier only matches a tab to the navigation and never signs anyone in.
 - Exposes the shell version and platform to approved Connect origins. Web features can check individual methods before enabling controls.
 - Checks update packages against the embedded verification key and the signed version. Only install updates distributed through Connect. Workflow artifacts are untrusted build outputs.
+- Keeps update checks and package downloads on the Connect domain used to sign in. Clients older than 0.1.6 on the European domain need a one-time installer update from notification settings in the browser.
 
 ## Development
 

@@ -12,7 +12,7 @@ use std::{
 use tauri::{async_runtime, AppHandle, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-const MANIFEST: &str = "https://connect.salesof.tech/api/desktop/latest";
+const MANIFEST_PATH: &str = "/api/desktop/latest";
 const MANIFEST_LIMIT: usize = 1024 * 1024;
 const PACKAGE_LIMIT: usize = 256 * 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
@@ -59,38 +59,57 @@ pub fn enabled() -> bool {
     cfg!(any(target_os = "macos", windows)) && release_key().is_some()
 }
 
-fn package_url(url: &Url) -> bool {
-    let Some(path) = url
-        .as_str()
-        .strip_prefix("https://connect.salesof.tech/api/desktop/releases/")
-    else {
-        return false;
-    };
-    let Some((version, target)) = path.split_once('/') else {
-        return false;
-    };
+fn manifest_for(page: &Url) -> Option<Url> {
+    if !crate::trusted(page) {
+        return None;
+    }
+    page.join(MANIFEST_PATH).ok()
+}
+
+// The server advertises the same canonical package on both domains. Validate
+// that exact slot, then construct the request from the pinned WebView origin.
+fn package_for(manifest: &Url, url: &Url, version: &str, target: &str) -> Option<Url> {
     let components: Vec<_> = version.split('.').collect();
-    components.len() == 3
-        && components
+    if !crate::trusted(manifest)
+        || components.len() != 3
+        || !components
             .iter()
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        && matches!(
+            .all(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+        || !matches!(
             target,
             "windows-x86_64" | "darwin-x86_64" | "darwin-aarch64"
         )
+    {
+        return None;
+    }
+    let path = format!("/api/desktop/releases/{version}/{target}");
+    if url.as_str() != format!("https://connect.salesof.tech{path}") {
+        return None;
+    }
+    manifest.join(&path).ok()
 }
 
-// Read only the secure staff session for the primary HTTPS origin. It stays
+fn same_site(page: &Url, endpoint: &Url) -> bool {
+    crate::trusted(page) && crate::trusted(endpoint) && page.origin() == endpoint.origin()
+}
+
+// Read only the secure staff session for this update's pinned HTTPS origin. It stays
 // entirely in native memory. Never attach credentials to a redirect or a URL
 // provided by JavaScript. WebView2 cookie access must run off the UI thread.
-async fn session_header(app: &AppHandle) -> Result<reqwest::header::HeaderValue> {
+async fn session_header(app: &AppHandle, endpoint: &Url) -> Result<reqwest::header::HeaderValue> {
     let window = app.get_webview_window("main").ok_or(Stop::Failed)?;
+    let endpoint = endpoint.clone();
     async_runtime::spawn_blocking(move || {
-        let endpoint = Url::parse(MANIFEST).map_err(|_| Stop::Failed)?;
-        if window.url().map_err(|_| Stop::Failed)?.origin() != endpoint.origin() {
+        let host = endpoint.host_str().ok_or(Stop::Failed)?;
+        if !same_site(&window.url().map_err(|_| Stop::Failed)?, &endpoint) {
             return Err(Stop::Failed);
         }
-        let cookies = window.cookies_for_url(endpoint).map_err(|_| Stop::Failed)?;
+        let cookies = window
+            .cookies_for_url(endpoint.clone())
+            .map_err(|_| Stop::Failed)?;
+        if !same_site(&window.url().map_err(|_| Stop::Failed)?, &endpoint) {
+            return Err(Stop::Failed);
+        }
         let cookie = cookies
             .iter()
             .find(|cookie| {
@@ -98,9 +117,9 @@ async fn session_header(app: &AppHandle) -> Result<reqwest::header::HeaderValue>
                     && cookie.secure() == Some(true)
                     && cookie.http_only() == Some(true)
                     && cookie.path() == Some("/")
-                    && cookie.domain().is_some_and(|domain| {
-                        domain.trim_start_matches('.') == "connect.salesof.tech"
-                    })
+                    && cookie
+                        .domain()
+                        .is_some_and(|domain| domain.trim_start_matches('.') == host)
             })
             .ok_or(Stop::Failed)?;
         let mut header =
@@ -326,16 +345,22 @@ impl Updates {
             .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|_| Stop::Failed)?;
-        let mut manifest = Url::parse(MANIFEST).map_err(|_| Stop::Failed)?;
+        let window = app.get_webview_window("main").ok_or(Stop::Failed)?;
+        let mut manifest =
+            manifest_for(&window.url().map_err(|_| Stop::Failed)?).ok_or(Stop::Failed)?;
+        let target = platform().ok_or(Stop::Failed)?;
         // A platform-only release must never prompt installations on the other OS.
         // The existing endpoint without this filter stays usable by older shells.
         manifest
             .query_pairs_mut()
-            .append_pair("platform", platform().ok_or(Stop::Failed)?)
+            .append_pair("platform", target)
             .append_pair("clientVersion", env!("CARGO_PKG_VERSION"));
         let response = client
-            .get(manifest)
-            .header(reqwest::header::COOKIE, session_header(app).await?)
+            .get(manifest.clone())
+            .header(
+                reqwest::header::COOKIE,
+                session_header(app, &manifest).await?,
+            )
             .timeout(Duration::from_secs(30))
             .header("Accept", "application/json")
             .send()
@@ -346,15 +371,18 @@ impl Updates {
         }
         let bytes = self.read_limited(app, response, MANIFEST_LIMIT).await?;
         let metadata = serde_json::from_slice(&bytes).map_err(|_| Stop::Failed)?;
-        let Some(update) = restore(app, key, metadata)? else {
+        let Some((update, package)) = restore(app, key, metadata, &manifest)? else {
             return Ok(None);
         };
         self.ensure_safe(app)?;
         self.slot.lock().map_err(|_| Stop::Failed)?.state = UpdateState::Downloading;
         (self.on_state)(app, UpdateState::Downloading);
         let response = client
-            .get(update.download_url.clone())
-            .header(reqwest::header::COOKIE, session_header(app).await?)
+            .get(package.clone())
+            .header(
+                reqwest::header::COOKIE,
+                session_header(app, &package).await?,
+            )
             .timeout(Duration::from_secs(10 * 60))
             .send()
             .await
@@ -412,7 +440,11 @@ impl Updates {
         } = &mut pending
         {
             let key = release_key().ok_or(Stop::Failed)?;
-            let update = restore(app, key, metadata.clone())?.ok_or(Stop::Failed)?;
+            let window = app.get_webview_window("main").ok_or(Stop::Failed)?;
+            let manifest =
+                manifest_for(&window.url().map_err(|_| Stop::Failed)?).ok_or(Stop::Failed)?;
+            let (update, _) =
+                restore(app, key, metadata.clone(), &manifest)?.ok_or(Stop::Failed)?;
             file.rewind().map_err(|_| Stop::Failed)?;
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(*len).map_err(|_| Stop::Failed)?;
@@ -435,28 +467,38 @@ impl Updates {
     }
 }
 
-fn restore(app: &AppHandle, key: &str, metadata: Value) -> Result<Option<Update>> {
+fn restore(
+    app: &AppHandle,
+    key: &str,
+    metadata: Value,
+    manifest: &Url,
+) -> Result<Option<(Update, Url)>> {
     // restore_update performs the plugin's native platform/version selection
     // and *requires* the signed version in the artifact's trusted comment.
     let update = app
         .updater_builder()
         .pubkey(key)
-        .endpoints(vec![Url::parse(MANIFEST).map_err(|_| Stop::Failed)?])
+        .endpoints(vec![manifest.clone()])
         .map_err(|_| Stop::Failed)?
         .version_comparator(|current, release| release.version > current)
         .build()
         .map_err(|_| Stop::Failed)?
         .restore_update(metadata)
         .map_err(|_| Stop::Failed)?;
-    if let Some(item) = &update {
-        if !package_url(&item.download_url) {
-            return Err(Stop::Failed);
-        }
+    if let Some(item) = update {
+        let package = package_for(
+            manifest,
+            &item.download_url,
+            &item.version,
+            platform().ok_or(Stop::Failed)?,
+        )
+        .ok_or(Stop::Failed)?;
         let signature = STANDARD.decode(&item.signature).map_err(|_| Stop::Failed)?;
         Signature::decode(std::str::from_utf8(&signature).map_err(|_| Stop::Failed)?)
             .map_err(|_| Stop::Failed)?;
+        return Ok(Some((item, package)));
     }
-    Ok(update)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -477,14 +519,51 @@ mod tests {
     }
 
     #[test]
-    fn only_release_origin_and_directory_are_allowed() {
-        for url in [
-            "https://connect.salesof.tech/api/desktop/releases/1.2.3/windows-x86_64",
-            "https://connect.salesof.tech/api/desktop/releases/1.2.3/darwin-aarch64",
+    fn update_requests_stay_on_the_signed_in_domain() {
+        for origin in [
+            "https://connect.salesof.tech",
+            "https://connect.salesoftech.com",
         ] {
-            assert!(package_url(&Url::parse(url).unwrap()));
+            let page = Url::parse(&format!("{origin}/tasks/42?filter=1#test")).unwrap();
+            let mut manifest = manifest_for(&page).unwrap();
+            assert_eq!(manifest.as_str(), format!("{origin}/api/desktop/latest"));
+            manifest
+                .query_pairs_mut()
+                .append_pair("clientVersion", "1.2.2");
+            let other = if origin.ends_with(".com") {
+                "https://connect.salesof.tech"
+            } else {
+                "https://connect.salesoftech.com"
+            };
+            for target in ["windows-x86_64", "darwin-aarch64", "darwin-x86_64"] {
+                let path = format!("/api/desktop/releases/1.2.3/{target}");
+                let canonical = Url::parse(&format!("https://connect.salesof.tech{path}")).unwrap();
+                let request = package_for(&manifest, &canonical, "1.2.3", target).unwrap();
+                assert_eq!(request.as_str(), format!("{origin}{path}"));
+                for endpoint in [&manifest, &request] {
+                    assert!(same_site(&page, endpoint));
+                    assert!(!same_site(&Url::parse(other).unwrap(), endpoint));
+                }
+            }
         }
         for url in [
+            "http://connect.salesoftech.com/",
+            "https://connect.salesoftech.com:777/",
+            "https://connect.salesoftech.com.invalid/",
+            "https://user@connect.salesoftech.com/",
+            "tauri://localhost/",
+        ] {
+            assert!(manifest_for(&Url::parse(url).unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn only_canonical_release_for_this_version_and_platform_is_allowed() {
+        let manifest = Url::parse("https://connect.salesoftech.com/api/desktop/latest").unwrap();
+        for url in [
+            "https://connect.salesoftech.com/api/desktop/releases/1.2.3/windows-x86_64",
+            "https://connect.salesof.tech/api/desktop/releases/1.2.4/windows-x86_64",
+            "https://connect.salesof.tech/api/desktop/releases/1.2.3/darwin-aarch64",
             "http://connect.salesof.tech/api/desktop/releases/1.2.3/windows-x86_64",
             "https://connect.salesof.tech:444/api/desktop/releases/1.2.3/windows-x86_64",
             "https://connect.salesof.tech.example/api/desktop/releases/1.2.3/windows-x86_64",
@@ -495,7 +574,13 @@ mod tests {
             "https://connect.salesof.tech/api/desktop/releases/1.2.3/windows-x86_64?token=bad",
             "https://connect.salesof.tech/api/desktop/releases/1.2.3/windows-x86_64#fragment",
         ] {
-            assert!(!package_url(&Url::parse(url).unwrap()));
+            assert!(package_for(
+                &manifest,
+                &Url::parse(url).unwrap(),
+                "1.2.3",
+                "windows-x86_64"
+            )
+            .is_none());
         }
     }
 
