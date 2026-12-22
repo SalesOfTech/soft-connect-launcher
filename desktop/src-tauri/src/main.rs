@@ -457,7 +457,10 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
 
 #[tauri::command]
 async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
-    if window.label() != "main" || !window.url().is_ok_and(|u| trusted(&u)) {
+    let Ok(page) = window.url() else {
+        return false;
+    };
+    if window.label() != "main" || !trusted(&page) {
         return false;
     }
     let app = window.app_handle();
@@ -472,10 +475,11 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
             agent,
         } => {
             let count = if staff { unread } else { 0 };
-            let (changed, badge_changed) = {
+            let (changed, badge_changed, staff_ready) = {
                 let Ok(mut s) = shell.0.lock() else {
                     return false;
                 };
+                let staff_ready = staff && !s.staff;
                 if !staff {
                     s.clear()
                 }
@@ -492,8 +496,11 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
                 s.lang = language;
                 let badge_changed = s.badge != count;
                 s.badge = count;
-                (changed, badge_changed)
+                (changed, badge_changed, staff_ready)
             };
+            if staff_ready {
+                launch::staff_ready(app, &page);
+            }
             if !staff {
                 app.state::<downloads::Downloads>().clear();
                 pointers::clear(app);

@@ -10,6 +10,7 @@ The Windows and macOS shell loads the hosted SOFT.Connect interface in a system 
 - Lets the active user test the selected notification style in a focused window. A preview uses fixed local text, has no inbox identifier, and never opens a link.
 - Saves files using a native dialog or a user-selected download folder. A transfer uses a short-lived handle and sequential chunks. The site cannot select a filesystem path or read files from the folder.
 - Accepts allowlisted `softconnect://` routes from the browser. The optional one-time identifier only matches a tab to the navigation and never signs anyone in.
+- Remembers which of the two Connect domains last reported an active staff session for this OS user, including after sign-out. Normal launches and launch at sign-in reuse that domain. A supported link takes priority on a cold start. A running window keeps its current domain. Only the domain choice is saved, with no account, path or credentials. Each domain keeps its own tabs and notification preferences.
 - Exposes the shell version and platform to approved Connect origins. Web features can check individual methods before enabling controls.
 - Checks update packages against the embedded verification key and the signed version. Only install updates distributed through Connect. Workflow artifacts are untrusted build outputs.
 - Keeps update checks and package downloads on the Connect domain used to sign in. Clients older than 0.1.6 on the European domain need a one-time installer update from notification settings in the browser.

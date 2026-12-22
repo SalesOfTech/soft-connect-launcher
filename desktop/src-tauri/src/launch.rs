@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::{fs, path::Path, sync::Mutex};
 
 use tauri::{AppHandle, Builder, Manager, WebviewWindow, Wry};
 #[cfg(not(windows))]
@@ -146,19 +146,55 @@ fn enqueue(app: &AppHandle, destination: Destination) {
     }
 }
 
+// A zero-byte marker belongs to this OS profile, not to an application
+// session. Never store a URL or move sign-in data between the two origins.
+const PROXY_MARKER: &str = "use-proxy";
+
+fn uses_proxy(config: &Path) -> bool {
+    fs::symlink_metadata(config.join(PROXY_MARKER))
+        .is_ok_and(|entry| entry.is_file() && entry.len() == 0)
+}
+
+fn remember_host(config: &Path, host: Option<&str>) {
+    let marker = config.join(PROXY_MARKER);
+    match host {
+        Some("connect.salesoftech.com") => {
+            if fs::create_dir_all(config).is_ok() {
+                let _ = fs::File::create_new(marker);
+            }
+        }
+        Some("connect.salesof.tech") => {
+            let _ = fs::remove_file(marker);
+        }
+        _ => {}
+    }
+}
+
 // Only called when creating the main window. An already running instance
 // keeps its current origin, session and drafts, including on a proxy link.
 pub(super) fn initial_home(app: &AppHandle) -> &'static str {
+    let proxy = app
+        .path()
+        .app_config_dir()
+        .is_ok_and(|dir| uses_proxy(&dir));
     let pending = app.state::<PendingLink>();
     let current = pending.0.lock().ok();
-    startup_url(current.as_deref().and_then(Option::as_ref))
+    startup_url(current.as_deref().and_then(Option::as_ref), proxy)
 }
 
-fn startup_url(destination: Option<&Destination>) -> &'static str {
-    if destination.is_some_and(|link| link.proxy) {
+fn startup_url(destination: Option<&Destination>, remembered_proxy: bool) -> &'static str {
+    if destination.map_or(remembered_proxy, |link| link.proxy) {
         "https://connect.salesoftech.com/"
     } else {
         crate::HOME
+    }
+}
+
+// A link alone never changes the preference. Remember the actual trusted
+// page once the staff session is ready, including after a cold start.
+pub(super) fn staff_ready(app: &AppHandle, page: &url::Url) {
+    if let Ok(config) = app.path().app_config_dir() {
+        remember_host(&config, page.host_str());
     }
 }
 
@@ -309,7 +345,7 @@ mod tests {
             let args = ["app".to_owned(), format!("softconnect://open{path}")];
             let link = argument(&args).unwrap();
             assert_eq!(link.detail(), path);
-            assert_eq!(startup_url(Some(&link)), crate::HOME);
+            assert_eq!(startup_url(Some(&link), true), crate::HOME);
         }
         for value in [
             "",
@@ -347,7 +383,7 @@ mod tests {
     #[test]
     fn handoff_only_selects_fixed_hosts_and_preserves_the_path_allowlist() {
         const ID: &str = "0123456789abcdef0123456789abcdef";
-        assert_eq!(startup_url(None), crate::HOME);
+        assert_eq!(startup_url(None, false), crate::HOME);
         for (host, home) in [
             ("open", crate::HOME),
             ("proxy", "https://connect.salesoftech.com/"),
@@ -355,7 +391,8 @@ mod tests {
             for path in ["/tickets/123", "/tasks/2", "/chats/direct/1", "/home"] {
                 let uri = format!("softconnect://{host}{path}#handoff={ID}");
                 let link = argument(&["app".to_owned(), uri]).unwrap();
-                assert_eq!(startup_url(Some(&link)), home);
+                assert_eq!(startup_url(Some(&link), false), home);
+                assert_eq!(startup_url(Some(&link), true), home);
                 assert_eq!(
                     link.detail(),
                     serde_json::json!({"path": path, "handoff": ID})
@@ -389,6 +426,28 @@ mod tests {
         }
         assert!(route("softconnect://proxy/tasks/1").is_none());
         assert!(route(&format!("softconnect://proxy.invalid/tasks/1#handoff={ID}")).is_none());
+    }
+
+    #[test]
+    fn restart_remembers_only_the_confirmed_host_until_primary_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let restart = || startup_url(None, uses_proxy(&config));
+        assert_eq!(restart(), crate::HOME);
+        remember_host(&config, Some("connect.salesoftech.com"));
+        assert_eq!(restart(), "https://connect.salesoftech.com/");
+        assert_eq!(fs::read(config.join(PROXY_MARKER)).unwrap(), b"");
+        // Opening a different destination, before authentication, cannot
+        // replace the last successful choice.
+        let link = route("softconnect://open/tasks/42").unwrap();
+        assert_eq!(startup_url(Some(&link), uses_proxy(&config)), crate::HOME);
+        remember_host(&config, Some("other.invalid"));
+        assert_eq!(restart(), "https://connect.salesoftech.com/");
+        remember_host(&config, Some("connect.salesof.tech"));
+        assert_eq!(restart(), crate::HOME);
+        assert!(!config.join(PROXY_MARKER).exists());
+        fs::write(config.join(PROXY_MARKER), b"invalid").unwrap();
+        assert_eq!(restart(), crate::HOME);
     }
 
     #[test]
