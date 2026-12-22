@@ -126,6 +126,10 @@ fn main() {
         eprintln!("Native window test timed out");
         std::process::exit(1);
     });
+    // WebView2 creates its profile before the installer smoke test runs.
+    // Keep every test window (including the banner) out of the staff profile.
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = format!("tech.salesof.window-test-{}", std::process::id());
     let (done, outcome) = mpsc::channel();
     let app = tauri::Builder::default()
         .manage(Shell(Mutex::new(Session {
@@ -169,7 +173,7 @@ fn main() {
             });
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("native application setup");
     let code = app.run_return(|_, _| {});
     assert_eq!(code, 0, "native application failed");
