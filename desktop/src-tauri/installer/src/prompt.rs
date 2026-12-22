@@ -1,22 +1,26 @@
+use crate::{protocol::Phase, Mode};
 use std::cell::{Cell, RefCell};
+use std::io::{BufRead, Read, Write};
 use std::rc::Rc;
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Owned, Result, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+        Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         LibraryLoader::GetModuleHandleW,
         Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     },
     UI::{HiDpi::*, Shell::SHCreateMemStream, WindowsAndMessaging::*},
 };
 
-const NEXT: i32 = 10;
-const CANCEL: i32 = 11;
 const MISSING: i32 = 20;
 const FALLBACK: i32 = 21;
 const STARTUP: usize = 1;
+const POLL: usize = 2;
 const DOCUMENT: &str = "https://setup.invalid/prompt.html";
 
 // Only the self-test reports which step failed. No HRESULTs, URLs, paths,
@@ -49,13 +53,65 @@ enum Stage {
 // run on it, so a timeout identifies the outstanding asynchronous step.
 thread_local! {
     static STEP: Cell<Stage> = const { Cell::new(Stage::Environment) };
+    static PHASE: Cell<Phase> = const { Cell::new(Phase::Loading) };
+}
+
+// Keep blocking pipe reads off the WebView STA. An orphaned helper closes
+// on EOF even while waiting for a click. No IPC message carries a path.
+unsafe fn status_stream() -> Option<Receiver<String>> {
+    for handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
+        if GetFileType(GetStdHandle(handle).ok()?) != FILE_TYPE_PIPE {
+            return None;
+        }
+    }
+    let (tx, rx) = sync_channel(128);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut input = std::io::stdin().lock();
+            loop {
+                let mut line = String::new();
+                if input.by_ref().take(32).read_line(&mut line).is_err() || !line.ends_with('\n') {
+                    return;
+                }
+                line.pop();
+                if line == "stop" || tx.try_send(line).is_err() {
+                    return;
+                }
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
+unsafe fn respond(message: &str, install: bool) -> bool {
+    let mut phase = PHASE.get();
+    let Some(reply) = phase.from_page(message, install) else {
+        return false;
+    };
+    PHASE.set(phase);
+    let mut output = std::io::stdout().lock();
+    if writeln!(output, "{reply}")
+        .and_then(|_| output.flush())
+        .is_err()
+    {
+        PostQuitMessage(FALLBACK);
+        return false;
+    }
+    if phase == Phase::Closed {
+        PostQuitMessage(0);
+    }
+    true
 }
 
 extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // All events run on this one STA. Close never counts as consent.
     unsafe {
         match msg {
-            WM_CLOSE => PostQuitMessage(CANCEL),
+            WM_CLOSE => {
+                if let Some(reply) = PHASE.get().dismiss() {
+                    respond(reply, false);
+                }
+            }
             WM_TIMER if w.0 == STARTUP => PostQuitMessage(FALLBACK),
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
@@ -106,7 +162,7 @@ unsafe fn attach(
     environment: &ICoreWebView2Environment,
     controller: &ICoreWebView2Controller,
     content: &str,
-    check: bool,
+    mode: Mode,
 ) -> Result<()> {
     STEP.set(Stage::Settings);
     let mut bounds = RECT::default();
@@ -224,7 +280,6 @@ unsafe fn attach(
         })),
         &mut token,
     )?;
-    let ready = Cell::new(false);
     web.add_WebMessageReceived(
         &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
@@ -239,19 +294,20 @@ unsafe fn attach(
             let mut message = PWSTR::null();
             args.TryGetWebMessageAsString(&mut message)?;
             match CoTaskMemPWSTR::from(message).to_string().as_str() {
-                "ready" if !ready.replace(true) => {
+                "ready" if PHASE.get() == Phase::Loading => {
                     let _ = KillTimer(Some(hwnd), STARTUP);
-                    if check {
+                    if mode == Mode::Check {
                         PostQuitMessage(0);
-                    } else {
+                    } else if respond("ready", false) {
                         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
                     }
                 }
-                "next" if ready.get() && !check => PostQuitMessage(NEXT),
-                "minimize" if ready.get() && !check => {
+                "minimize" if mode != Mode::Check => {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 }
-                "cancel" => PostQuitMessage(CANCEL),
+                line if mode != Mode::Check => {
+                    respond(line, mode == Mode::Install);
+                }
                 _ => {}
             }
             Ok(())
@@ -262,8 +318,19 @@ unsafe fn attach(
     web.Navigate(&HSTRING::from(DOCUMENT))
 }
 
-unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Result<i32> {
+unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, mode: Mode) -> Result<i32> {
     STEP.set(Stage::Timer);
+    let channel = if mode == Mode::Check {
+        None
+    } else {
+        let Some(channel) = status_stream() else {
+            return Ok(FALLBACK);
+        };
+        if SetTimer(Some(hwnd), POLL, 65, None) == 0 {
+            return Ok(FALLBACK);
+        }
+        Some(channel)
+    };
     if SetTimer(Some(hwnd), STARTUP, 9000, None) == 0 {
         return Ok(FALLBACK);
     }
@@ -283,7 +350,7 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Resul
                         PostQuitMessage(FALLBACK);
                         return Ok(());
                     };
-                    if attach(hwnd, &environment, &ctrl, &content, check).is_err() {
+                    if attach(hwnd, &environment, &ctrl, &content, mode).is_err() {
                         PostQuitMessage(FALLBACK);
                     }
                     *keeper.borrow_mut() = Some(ctrl);
@@ -298,10 +365,35 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Resul
     STEP.set(Stage::Browser);
     CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), data, None, &completed)?;
     let mut msg = MSG::default();
-    let result = loop {
+    let result = 'pump: loop {
         match GetMessageW(&mut msg, None, 0, 0).0 {
             -1 => break FALLBACK,
             0 => break msg.wParam.0 as i32,
+            _ if msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam.0 == POLL => {
+                let Some(channel) = &channel else { continue };
+                loop {
+                    let line = match channel.try_recv() {
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => break 'pump FALLBACK,
+                        Ok(line) => line,
+                    };
+                    let mut phase = PHASE.get();
+                    if !phase.accept_status(&line) {
+                        break 'pump FALLBACK;
+                    }
+                    PHASE.set(phase);
+                    let Some(ctrl) = saved.borrow().clone() else {
+                        break 'pump FALLBACK;
+                    };
+                    if ctrl
+                        .CoreWebView2()
+                        .and_then(|web| web.PostWebMessageAsString(&HSTRING::from(line)))
+                        .is_err()
+                    {
+                        break 'pump FALLBACK;
+                    }
+                }
+            }
             _ => {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -325,16 +417,16 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, check: bool) -> Resul
     Ok(result)
 }
 
-pub fn show(content: String, check: bool) -> i32 {
-    let code = start(content, check);
-    if check && code == FALLBACK {
+pub fn show(content: String, mode: Mode) -> i32 {
+    let code = start(content, mode);
+    if mode == Mode::Check && code == FALLBACK {
         STEP.get() as i32
     } else {
         code
     }
 }
 
-fn start(content: String, check: bool) -> i32 {
+fn start(content: String, mode: Mode) -> i32 {
     // Never allow environment overrides to select another executable or profile.
     if std::env::vars_os().any(|(key, _)| {
         key.to_string_lossy()
@@ -372,7 +464,7 @@ fn start(content: String, check: bool) -> i32 {
                         match create_window() {
                             Ok(hwnd) => {
                                 let code =
-                                    run(hwnd, content, &HSTRING::from(path.as_os_str()), check)
+                                    run(hwnd, content, &HSTRING::from(path.as_os_str()), mode)
                                         .unwrap_or(FALLBACK);
                                 let _ = DestroyWindow(hwnd);
                                 code

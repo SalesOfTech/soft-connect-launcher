@@ -26,6 +26,12 @@ cargo test --locked --manifest-path src-tauri/installer/Cargo.toml
 
 The manual build workflow supports separate platform targets. Packaging requires the reviewed revision of main. It has read-only repository permissions and no release signing credentials.
 
+### Windows setup
+
+The Windows package uses a local WebView2 window for a clean, per-user installation and for removal that keeps the profile. NSIS still owns directory validation, progress, registration and removal. Choose the folder or advanced options to use the standard wizard. Existing installations, elevated runs, high contrast, missing WebView2 and recovery paths use the standard wizard. Unattended updates skip the window.
+
+The packaging workflow runs [build.ps1](desktop/src-tauri/installer/build.ps1) with the x64 Rust target and the MSVC x86 tools, then passes both the generated template and the hooks to Tauri. A local build without this step uses the stock installer. Review [the pinned template](desktop/src-tauri/installer/template.mjs) when changing the CLI. The interactive test helper and adapter live in separate build directories and never ship. A disposable runner checks the actual package in silent mode and verifies that the synthetic profiles survive removal.
+
 ## Trust boundary
 
 The native interface accepts specific operations from the main window on approved HTTPS origins. The client version is compatibility metadata. Authorization remains with the service. Please keep personal data, credentials, and session information out of public issues and logs.

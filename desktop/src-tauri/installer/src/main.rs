@@ -1,11 +1,13 @@
 #![windows_subsystem = "windows"]
 
-// A one-shot, unelevated prompt. NSIS remains the only installer/uninstaller.
+// An isolated, unelevated UI. NSIS remains the only installer/uninstaller.
 // No app links, command execution, user data or shared Connect sessions.
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 #[cfg(windows)]
 mod prompt;
+#[cfg(any(windows, test))]
+mod protocol;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -15,69 +17,40 @@ enum Mode {
 }
 
 fn document(mode: Mode, language: &str) -> String {
-    let (locale, title, description, minimize, close, next) = match (language, mode == Mode::Remove)
-    {
-        ("1049", false) => (
-            "ru",
-            "Ожидание установки…",
-            "Далее можно выбрать папку для SOFT.Connect.",
-            "Свернуть",
-            "Закрыть",
-            "Продолжить",
-        ),
-        ("1049", true) => (
-            "ru",
-            "Удаление SOFT.Connect",
-            "Далее можно выбрать, сохранить ли данные приложения.",
-            "Свернуть",
-            "Закрыть",
-            "Продолжить",
-        ),
-        ("1029", false) => (
-            "cs",
-            "Čekání na instalaci…",
-            "V dalším kroku vyberete složku pro SOFT.Connect.",
-            "Minimalizovat",
-            "Zavřít",
-            "Pokračovat",
-        ),
-        ("1029", true) => (
-            "cs",
-            "Odinstalace SOFT.Connect",
-            "V dalším kroku si vyberete, zda zachovat data aplikace.",
-            "Minimalizovat",
-            "Zavřít",
-            "Pokračovat",
-        ),
-        (_, false) => (
-            "en",
-            "Waiting for installation…",
-            "Choose the folder for SOFT.Connect in the next step.",
-            "Minimize",
-            "Close",
-            "Continue",
-        ),
-        (_, true) => (
-            "en",
-            "Remove SOFT.Connect",
-            "Choose whether to keep your app data in the next step.",
-            "Minimize",
-            "Close",
-            "Continue",
-        ),
+    let locale = match language {
+        "1049" => "ru",
+        "1029" => "cs",
+        _ => "en",
     };
-    include_str!("../prompt.html")
+    let operation = if mode == Mode::Remove {
+        "remove"
+    } else {
+        "install"
+    };
+    let html = include_str!("../prompt.html")
         .replace("\r\n", "\n")
         .replace("__LANG__", locale)
-        .replace("__TITLE__", title)
-        .replace("__DESCRIPTION__", description)
-        .replace("__MINIMIZE__", minimize)
-        .replace("__CLOSE__", close)
-        .replace("__NEXT__", next)
+        .replace("__MODE__", operation)
         .replace(
             "__LOGO__",
             &STANDARD.encode(include_bytes!("../../../branding/logo.png")),
-        )
+        );
+    #[cfg(feature = "wizard-test")]
+    if let Ok(case) = std::env::var("CONNECT_WIZARD_CASE") {
+        if matches!(case.as_str(), "install" | "remove" | "native" | "cancel") {
+            return html
+                .replace(
+                    "script-src ",
+                    "script-src 'sha256-7wv2aUDx/VN8pOzIov6CZT5Oc/plDh2/KpDtQFct9Fw=' ",
+                )
+                .replace("<body ", &format!("<body data-scenario=\"{case}\" "))
+                .replace(
+                    "</body>",
+                    &include_str!("../smoke.html").replace("\r\n", "\n"),
+                );
+        }
+    }
+    html
 }
 
 #[cfg(windows)]
@@ -89,7 +62,7 @@ fn main() {
         [cmd, lang] if cmd == "--remove" => (Mode::Remove, lang.to_str().unwrap_or_default()),
         _ => std::process::exit(22),
     };
-    std::process::exit(prompt::show(document(mode, language), mode == Mode::Check));
+    std::process::exit(prompt::show(document(mode, language), mode));
 }
 
 #[cfg(all(not(windows), not(test)))]

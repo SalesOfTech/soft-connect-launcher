@@ -149,6 +149,12 @@ jobs:
             bundle = @{ createUpdaterArtifacts = $false }
           }
           $options = @('--bundles', 'nsis', '--no-sign')
+          if ($IsWindows) {
+            $config.bundle.windows = @{ nsis = @{
+              template = (Resolve-Path 'src-tauri/target/connect-prompt/installer.nsi').Path
+              installerHooks = (Resolve-Path 'src-tauri/installer/hooks.nsh').Path
+            } }
+          }
           if ($IsMacOS) {
             $config.bundle.macOS = @{ signingIdentity = '-' }
             $options = @('--bundles', 'app,dmg')
@@ -177,7 +183,7 @@ jobs:
           mkdir "$RUNNER_TEMP/unpacked"
           tar -xzf "$archive" -C "$RUNNER_TEMP/unpacked"
           codesign --verify --deep --strict "$RUNNER_TEMP/unpacked/"*.app
-      - name: Check that the Windows installer is unsigned
+      - name: Exercise Windows setup and removal before exporting the unsigned package
         if: inputs.mode == 'package' && runner.os == 'Windows'
         run: |
           $files = @(Get-ChildItem "src-tauri/target/$env:TARGET/release/bundle/nsis/*-setup.exe" -File)
@@ -185,6 +191,8 @@ jobs:
           if ((Get-AuthenticodeSignature -LiteralPath $files[0].FullName).Status -ne 'NotSigned') {
             throw 'Unexpected installer signature'
           }
+          & ./src-tauri/installer/smoke-wizard.ps1
+          & ./src-tauri/installer/smoke-package.ps1 -Installer $files[0].FullName -Binary (Resolve-Path "src-tauri/target/$env:TARGET/release/soft-connect.exe").Path
           $null = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/packages"
           Copy-Item -LiteralPath $files[0].FullName -Destination "$env:RUNNER_TEMP/packages/soft-connect-$env:TARGET-setup.exe"
       - *check-main

@@ -6,6 +6,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (!$vs -or $LASTEXITCODE) { throw 'MSVC with x86 support is required for the NSIS adapter' }
+$vc = Join-Path $vs 'VC\Auxiliary\Build\vcvars32.bat'
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 $output = Join-Path $PSScriptRoot '..\target\connect-prompt'
 $arguments = @('--locked', '--manifest-path', $manifest, '--target', $Target, '--target-dir', $output, '--release')
@@ -54,3 +58,26 @@ try {
 } finally {
     $check.Dispose()
 }
+
+# The 32-bit NSIS adapter hosts no HTML. Build with the x86 environment
+# scoped to cmd.exe so it cannot change the x64 Rust/linker configuration.
+foreach ($dir in 'wizard', 'wizard-test') {
+    $folder = Join-Path $output $dir
+    $null = New-Item -ItemType Directory -Force -Path $folder
+    $flags = if ($dir -eq 'wizard-test') { '/DCONNECT_WIZARD_TEST' } else { '' }
+    Push-Location -LiteralPath $folder
+    try {
+        $command = 'call "{0}" && cl.exe /nologo /std:c++17 /O1 /MT /W4 /WX /LD {1} "{2}\wizard.cpp" /link /OUT:Wizard.dll user32.lib advapi32.lib comctl32.lib' -f $vc, $flags, $PSScriptRoot
+        & $env:ComSpec /d /c $command
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath 'Wizard.dll')) {
+            throw "Could not build $dir"
+        }
+    } finally { Pop-Location }
+}
+
+$testOutput = Join-Path $output 'fixture'
+& cargo build --locked --manifest-path $manifest --target $Target --target-dir $testOutput --release --features wizard-test
+if ($LASTEXITCODE) { throw 'Connect wizard fixture build failed' }
+Copy-Item -LiteralPath "$testOutput\$Target\release\connect-setup-prompt.exe" -Destination "$output\wizard-test\connect-setup-test.exe" -Force
+node "$PSScriptRoot\template.mjs" ([IO.Path]::GetFullPath("$output\installer.nsi"))
+if ($LASTEXITCODE) { throw 'Could not prepare the reviewed NSIS template' }

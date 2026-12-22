@@ -1,0 +1,19 @@
+<script>
+  // Compiled exclusively into the isolated, synthetic wizard harness.
+  const scenario = document.body.dataset.scenario
+  if (scenario === 'cancel') cancel.click()
+  else if (scenario === 'native') options.click()
+  else if (scenario === mode) {
+    let intermediate = false
+    host.addEventListener('message', ({ data }) => {
+      const percent = Number(track.getAttribute('aria-valuenow'))
+      if (!track.hidden && percent > 0 && percent < 99) intermediate = true
+      if (data === 'done' && intermediate && phase === 'done' && !cancel.disabled &&
+          track.hidden && title.textContent === complete && next.offsetWidth > 0) {
+        if (mode === 'install') options.click()
+        else next.click()
+      }
+    })
+    next.click()
+  }
+</script>

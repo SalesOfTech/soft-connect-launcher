@@ -1,57 +1,212 @@
-; Loaded by Tauri after MUI2.nsh and before its first welcome page. Do not
-; override Tauri sections, the WebView2 bootstrapper or any registry actions.
-!define MUI_CUSTOMFUNCTION_GUIINIT ConnectPrompt
-!define MUI_CUSTOMFUNCTION_UNGUIINIT un.ConnectPrompt
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW ConnectWelcome
-Var ConnectContinue
+; Tauri includes this before declaring the product, installer flags and pages.
+; Expand ConnectCallbacks after the corresponding InstFiles declaration.
+!addplugindir /x86-unicode "${TAURIDIR}\target\connect-prompt\wizard"
 
-!macro ConnectPromptBody PREFIX ACTION
-  ; Silent, passive, repair/update and ALL other command-line invocations
-  ; retain the upstream installer. Never run the web prompt elevated.
-  IfSilent done
-  Push $0
-  Push $1
-  ${${PREFIX}GetParameters} $0
-  StrCmp $0 "" 0 native
-  UserInfo::GetAccountType
-  Pop $0
-  StrCmp $0 "User" 0 native
-  InitPluginsDir
-  ClearErrors
-  File "/oname=$PLUGINSDIR\connect-setup-prompt.exe" "${TAURIDIR}\target\connect-prompt\x86_64-pc-windows-msvc\release\connect-setup-prompt.exe"
-  IfErrors native
-  StrCpy $1 ""
-  ExecWait '"$PLUGINSDIR\connect-setup-prompt.exe" --${ACTION} $LANGUAGE' $1
-  IfErrors native
-  ; Only an explicit Cancel/close cancels the setup. All startup errors,
-  ; exits due to a missing runtime, and unexpected codes use native pages.
-  StrCmp $1 "11" cancel
-  StrCmp $1 "10" 0 native
-  StrCpy $ConnectContinue "1"
-  Goto native
-  cancel:
-    SetErrorLevel 1
-    Quit
-  native:
-    ClearErrors
-    Pop $1
-    Pop $0
-  done:
+Var ConnectWizard
+Var ConnectCheck
+Var ConnectNext
+
+!macro NSIS_HOOK_PREFINISHPAGE
+  !undef MUI_PAGE_CUSTOMFUNCTION_PRE
+  !define MUI_PAGE_CUSTOMFUNCTION_PRE ConnectFinishPre
 !macroend
 
-Function ConnectPrompt
-  !insertmacro ConnectPromptBody "" "install"
-FunctionEnd
+!macro ConnectInteractive
+  !if "${INSTALLMODE}" != "currentUser"
+    Return
+  !endif
+  IfSilent native
+  StrCmp $InstallerArgs "" 0 native
+  StrCmp $PassiveMode 1 native
+  StrCmp $UpdateMode 1 native
+  UserInfo::GetAccountType
+  Pop $ConnectCheck
+  StrCmp $ConnectCheck "User" 0 native
+!macroend
 
-Function un.ConnectPrompt
-  !insertmacro ConnectPromptBody "un." "remove"
-FunctionEnd
+; Run in the page callback on the NSIS UI thread. The helper is deliberately
+; extracted next to Wizard.dll for both installation and removal.
+!macro ConnectStart ACTION
+  ClearErrors
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\connect-setup-prompt.exe" "${TAURIDIR}\target\connect-prompt\x86_64-pc-windows-msvc\release\connect-setup-prompt.exe"
+  IfErrors native
+  Wizard::Start /NOUNLOAD "${ACTION}" "$LANGUAGE"
+  Pop $ConnectCheck
+  IfErrors stop
+  StrCmp $ConnectCheck "cancel" cancel
+  StrCmp $ConnectCheck "proceed" accepted
+  stop:
+    Wizard::Stop /NOUNLOAD
+    Goto native
+  cancel:
+    Wizard::Stop /NOUNLOAD
+    SetErrorLevel 1
+    Quit
+  accepted:
+    StrCpy $ConnectWizard "active"
+!macroend
 
-; Acknowledge only the install welcome page, once. Never skip the native
-; uninstall confirmation, maintenance choices, directory, errors or finish.
-Function ConnectWelcome
-  StrCmp $ConnectContinue "1" 0 done
-  StrCpy $ConnectContinue ""
-  System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 1, p 0) i'
-  done:
-FunctionEnd
+!macro ConnectCallbacks PREFIX
+!if "${PREFIX}" == ""
+  Function ConnectCheckClean
+    IfFileExists "$INSTDIR" existing
+    ReadRegStr $ConnectCheck SHCTX "${MANUPRODUCTKEY}" ""
+    StrCmp $ConnectCheck "" 0 existing
+    ReadRegStr $ConnectCheck SHCTX "${UNINSTKEY}" ""
+    StrCmp $ConnectCheck "" 0 existing
+    ReadRegStr $ConnectCheck SHCTX "${UNINSTKEY}" "UninstallString"
+    StrCmp $ConnectCheck "" 0 existing
+    ReadRegStr $ConnectCheck HKLM "${UNINSTKEY}" "UninstallString"
+    StrCmp $ConnectCheck "" 0 existing
+    Call FindWixInstall
+    StrCmp $WixSearchResult "" 0 existing
+    ClearErrors
+    StrCpy $ConnectCheck "clean"
+    Return
+    existing:
+      StrCpy $ConnectCheck "existing"
+  FunctionEnd
+
+  Function ConnectWelcome
+    Call SkipIfPassive
+    ; A trip back from Advanced always stays in the native wizard.
+    StrCmp $ConnectWizard "" 0 native
+    StrCpy $ConnectWizard "native"
+    !if "${LICENSE}" != ""
+      Return
+    !endif
+    !if "${STARTMENUFOLDER}" != ""
+      Return
+    !endif
+    ; NSIS strips /D= from the argument string before .onInit.
+    StrCmp $CmdLineInstallDir "" 0 native
+    StrCmp $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}" 0 native
+    !insertmacro ConnectInteractive
+    Call ConnectCheckClean
+    StrCmp $ConnectCheck "clean" 0 native
+
+    !insertmacro ConnectStart "install"
+    ; A second installer may have finished while the user was deciding.
+    Call ConnectCheckClean
+    StrCmp $ConnectCheck "clean" acceptedClean
+    Call ConnectStop
+    Return
+    acceptedClean:
+    ; Only skip Welcome. PageReinstall still runs its own detection.
+    Abort
+    native:
+      ClearErrors
+  FunctionEnd
+
+  Function ConnectDirectory
+    StrCmp $ConnectWizard "active" 0 done
+    ; Keep native directory validation, disk-space checks and the normal
+    ; Next action. A disabled button must remain visible for correction.
+    StrCmp $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}" 0 fallback
+    GetInstDirError $ConnectCheck
+    StrCmp $ConnectCheck 0 0 fallback
+    GetDlgItem $ConnectNext $HWNDPARENT 1
+    System::Call 'user32::IsWindowEnabled(p $ConnectNext) i .s'
+    Pop $ConnectCheck
+    StrCmp $ConnectCheck 1 0 fallback
+    System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 1, p 0) i .s'
+    Pop $ConnectCheck
+    StrCmp $ConnectCheck 1 done
+    fallback:
+      Call ConnectStop
+    done:
+  FunctionEnd
+
+  Function ConnectFinishPre
+    Call SkipIfPassive
+    StrCmp $ConnectWizard "finished" 0 done
+    Abort
+    done:
+  FunctionEnd
+!else
+  Function un.ConnectConfirm
+    Call un.SkipIfPassive
+    StrCmp $DeleteAppDataCheckboxState 1 native
+    !insertmacro ConnectInteractive
+    ; PageLeaveReinstall runs the original uninstall.exe in place with
+    ; _?= (removed by NSIS). A normal removal runs a temporary copy.
+    ClearErrors
+    GetFullPathName $ConnectNext "$INSTDIR\uninstall.exe"
+    IfErrors native
+    StrCmp $EXEPATH $ConnectNext native
+    ReadRegStr $ConnectCheck SHCTX "${UNINSTKEY}" "UninstallString"
+    StrCmp $ConnectCheck '"$ConnectNext"' 0 native
+    !insertmacro ConnectStart "remove"
+    StrCpy $DeleteAppDataCheckboxState 0
+    Abort
+    native:
+      ; The standard page and its original checkbox callbacks handle
+      ; advanced removal, including /DELETEAPPDATA.
+      ClearErrors
+  FunctionEnd
+!endif
+
+  Function ${PREFIX}ConnectStop
+    StrCpy $ConnectWizard "native"
+    Wizard::Stop /NOUNLOAD
+    ClearErrors
+  FunctionEnd
+
+  ; Quit bypasses the InstFiles LEAVE callback.
+  !if "${PREFIX}" == ""
+    Function .onGUIEnd
+  !else
+    Function un.onGUIEnd
+  !endif
+    StrCmp $ConnectWizard "active" 0 done
+    Call ${PREFIX}ConnectStop
+    done:
+  FunctionEnd
+
+  Function ${PREFIX}ConnectTrack
+    StrCmp $ConnectWizard "active" 0 done
+    ClearErrors
+    Wizard::Track /NOUNLOAD "$mui.InstFilesPage.ProgressBar"
+    IfErrors 0 done
+    Call ${PREFIX}ConnectStop
+    done:
+  FunctionEnd
+
+  Function ${PREFIX}ConnectFinish
+    StrCmp $ConnectWizard "active" 0 done
+    ; InstFiles LEAVE runs even on Abort. Keep errors, restart prompts and
+    ; incomplete operations on the original MUI pages with their details.
+    IfAbort fallback
+    IfRebootFlag fallback
+    !if "${PREFIX}" == ""
+      IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 fallback
+      IfFileExists "$INSTDIR\uninstall.exe" 0 fallback
+      ReadRegStr $ConnectCheck SHCTX "${UNINSTKEY}" "UninstallString"
+      StrCmp $ConnectCheck '"$INSTDIR\uninstall.exe"' 0 fallback
+    !else
+      IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" fallback
+      IfFileExists "$INSTDIR\uninstall.exe" fallback
+      ReadRegStr $ConnectCheck SHCTX "${UNINSTKEY}" "UninstallString"
+      StrCmp $ConnectCheck "" 0 fallback
+    !endif
+    ClearErrors
+    Wizard::Finish /NOUNLOAD
+    Pop $ConnectCheck
+    IfErrors fallback
+    StrCmp $ConnectCheck "close" handled
+    !if "${PREFIX}" == ""
+      StrCmp $ConnectCheck "launch" 0 fallback
+      Call RunMainBinary
+    !else
+      Goto fallback
+    !endif
+    handled:
+      StrCpy $ConnectWizard "finished"
+      SetAutoClose true
+      Return
+    fallback:
+      Call ${PREFIX}ConnectStop
+    done:
+  FunctionEnd
+!macroend
