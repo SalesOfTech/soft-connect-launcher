@@ -76,11 +76,22 @@ try {
 
     # No restart or user arguments. Never launch the installed application.
     Invoke-SilentPackage $setup.FullName "/S /NS /D=$destination"
-    if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $app.FullName).Hash -or
-        !(Test-Path -LiteralPath $uninstaller -PathType Leaf) -or
-        (Get-Item -LiteralPath $uninstallKey).GetValue('UninstallString') -ne ('"{0}"' -f $uninstaller) -or
-        (Get-Item -LiteralPath "$protocol\shell\open\command").GetValue('') -ne ('"{0}" "%1"' -f $installed)) {
-        throw 'Installed binary or per-user registration mismatch'
+    # tauri-bundler patches the first bundle marker for NSIS and restores the
+    # build output afterwards. Reproduce just that change in memory.
+    $expected = [IO.File]::ReadAllBytes($app.FullName)
+    $offset = [Text.Encoding]::Latin1.GetString($expected).IndexOf('__TAURI_BUNDLE_TYPE_VAR_UNK', [StringComparison]::Ordinal)
+    if ($offset -lt 0) { throw 'Tauri bundle marker missing from build output' }
+    [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS').CopyTo($expected, $offset)
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expected))
+    if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $hash) {
+        throw 'Installed executable differs from the NSIS build'
+    }
+    if (!(Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw 'Missing uninstaller' }
+    if ((Get-Item -LiteralPath $uninstallKey).GetValue('UninstallString') -ne ('"{0}"' -f $uninstaller)) {
+        throw 'Per-user uninstall command mismatch'
+    }
+    if ((Get-Item -LiteralPath "$protocol\shell\open\command").GetValue('') -ne ('"{0}" "%1"' -f $installed)) {
+        throw 'Per-user protocol registration mismatch'
     }
 
     # Run a copy synchronously so NSIS can remove the original without a child-process race.
