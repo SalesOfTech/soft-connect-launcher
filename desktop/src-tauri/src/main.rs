@@ -131,7 +131,7 @@ struct Session {
     last_preview: Option<Instant>,
     badge: u32,
     ring_at: Option<Instant>,
-    section: Option<&'static str>,
+    navigation: Option<launch::PendingNavigation>,
 }
 
 impl Default for Session {
@@ -154,7 +154,7 @@ impl Default for Session {
             last_preview: None,
             badge: 0,
             ring_at: None,
-            section: None,
+            navigation: None,
         }
     }
 }
@@ -162,6 +162,15 @@ impl Default for Session {
 impl Session {
     fn fresh(&self) -> bool {
         self.staff && self.last.is_some_and(|stamp| stamp.elapsed() <= FRESH)
+    }
+    fn leave_staff(&mut self) {
+        // A cold-start destination may wait through the initial login screen.
+        // Never carry an authenticated user's command into the next session.
+        if self.staff {
+            self.navigation = None;
+        }
+        self.staff = false;
+        self.clear();
     }
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -289,38 +298,10 @@ fn section_args(args: &[String]) -> Option<&'static str> {
     section(arg.strip_prefix("--connect-section=")?)
 }
 
-fn dispatch_section(window: &WebviewWindow) {
-    if !window.url().is_ok_and(|url| trusted(&url)) {
-        return;
-    }
-    let pending = window.state::<Shell>().0.lock().ok().and_then(|mut s| {
-        if s.fresh() && !s.blocked {
-            s.section.take()
-        } else {
-            None
-        }
-    });
-    if let Some(name) = pending {
-        let _ = window.eval(format!(
-            "window.dispatchEvent(new CustomEvent('connect:desktop-section',{{detail:'{name}'}}))"
-        ));
-    }
-}
-
 fn open_section(value: &str) {
     let Some(app) = APP.get() else { return };
     let Some(name) = section(value) else { return };
-    foreground(app);
-    if let Ok(mut s) = app.state::<Shell>().0.lock() {
-        // A pending action is only held during login or initial page load.
-        if s.staff && s.blocked {
-            return;
-        }
-        s.section = Some(name);
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        dispatch_section(&window);
-    }
+    launch::open_section(app, name);
 }
 
 fn activate_notice(key: u64) {
@@ -381,9 +362,6 @@ enum Feature {
     #[cfg(windows)]
     #[serde(rename = "notification-settings")]
     NotificationSettings {},
-    #[cfg(windows)]
-    #[serde(rename = "notification-status")]
-    NotificationStatus {},
     Pointers {
         overlay: pointers::Overlay,
     },
@@ -436,13 +414,6 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
         Feature::NotificationSettings {} if frame::foreground(&window) == Some(true) => {
             ok(tauri_plugin_opener::open_url("ms-settings:notifications", None::<&str>).is_ok())
         }
-        #[cfg(windows)]
-        Feature::NotificationStatus {} => {
-            let status = tauri::async_runtime::spawn_blocking(notices::status)
-                .await
-                .ok()?;
-            Some(serde_json::Value::String(status.into()))
-        }
         Feature::Pointers { overlay } => ok(pointers::handle(&window, overlay)),
         Feature::Sound { tone, volume }
             if volume <= 100 && frame::foreground(&window) == Some(true) =>
@@ -464,16 +435,16 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
 }
 
 #[tauri::command]
-async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
+async fn desktop_signal(window: WebviewWindow, signal: Signal) -> Result<bool, String> {
     let Ok(page) = window.url() else {
-        return false;
+        return Ok(false);
     };
     if window.label() != "main" || !trusted(&page) {
-        return false;
+        return Ok(false);
     }
     let app = window.app_handle();
     let shell = app.state::<Shell>();
-    match signal {
+    Ok(match signal {
         Signal::Frame { action } => frame::handle(&window, action),
         Signal::Status {
             staff,
@@ -485,11 +456,11 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
             let count = if staff { unread } else { 0 };
             let (changed, badge_changed, staff_ready) = {
                 let Ok(mut s) = shell.0.lock() else {
-                    return false;
+                    return Ok(false);
                 };
                 let staff_ready = staff && !s.staff;
                 if !staff {
-                    s.clear()
+                    s.leave_staff();
                 }
                 s.staff = staff;
                 s.agent = if staff { webview_agent(&agent) } else { None };
@@ -526,7 +497,6 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
                 badge(&window, count);
             }
             if staff {
-                dispatch_section(&window);
                 launch::dispatch(&window);
                 updater.check_if_due(app);
                 offer::if_ready(app);
@@ -541,41 +511,41 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
         } => {
             let epoch = {
                 let Ok(mut s) = shell.0.lock() else {
-                    return false;
+                    return Ok(false);
                 };
                 if generation <= s.generation {
-                    return false;
+                    return Ok(false);
                 }
                 s.generation = generation;
                 s.clear();
                 if enabled && !s.fresh() {
-                    return false;
+                    return Ok(false);
                 }
                 s.epoch
             };
             notices::clear_call();
             banners::clear(app);
             if !enabled {
-                return true;
+                return Ok(true);
             }
             let delivery = if custom {
                 // A Connect banner is our own local window. Never ask the OS
                 // for toast access when the user chose that delivery mode.
-                Some(Delivery::Connect)
+                Ok(Delivery::Connect)
             } else {
                 tauri::async_runtime::spawn_blocking(move || notices::permission(request))
                     .await
-                    .unwrap_or(false)
-                    .then_some(Delivery::System)
+                    .unwrap_or_else(|_| Err("unavailable".into()))
+                    .map(|_| Delivery::System)
             };
             let Ok(mut s) = shell.0.lock() else {
-                return false;
+                return Ok(false);
             };
             if s.epoch != epoch || !s.fresh() {
-                return false;
+                return Ok(false);
             }
-            s.delivery = delivery;
-            delivery.is_some()
+            s.delivery = Some(delivery?);
+            true
         }
         Signal::Clear => {
             if let Ok(mut s) = shell.0.lock() {
@@ -586,7 +556,7 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> bool {
         }
         Signal::Notice { id } => deliver(&window, Target::Inbox(id), None).await,
         Signal::Ring { id, kind } => deliver(&window, Target::Call(id, kind), None).await,
-    }
+    })
 }
 
 async fn deliver(
@@ -779,12 +749,7 @@ fn main() {
     notices::init();
     let app = launch::install(tauri::Builder::default().plugin(
         tauri_plugin_single_instance::init(|app, args, _| {
-            if launch::from_args(app, &args) {
-                return;
-            }
-            if let Some(name) = section_args(&args) {
-                open_section(name)
-            } else {
+            if !launch::from_args(app, &args) {
                 foreground(app)
             }
         }),
@@ -806,9 +771,6 @@ fn main() {
             )?;
         }
         shortcuts::init(app.handle());
-        if let Ok(mut state) = app.state::<Shell>().0.lock() {
-            state.section = section_args(&std::env::args().collect::<Vec<_>>());
-        }
         setup_tray(app.handle())?;
         let home = launch::initial_home(app.handle());
         let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(home.parse()?))
@@ -836,8 +798,7 @@ fn main() {
             .on_page_load(|view, payload| {
                 if payload.event() == PageLoadEvent::Started {
                     if let Ok(mut s) = view.state::<Shell>().0.lock() {
-                        s.clear();
-                        s.staff = false;
+                        s.leave_staff();
                         s.agent = None;
                         s.last = None;
                         s.generation = 0;

@@ -111,6 +111,57 @@ function Invoke-Removal {
     }
 }
 
+# Windows PowerShell includes the WinRT projection. Probe the actual installed
+# sender on this disposable machine without opening Connect or using an account.
+function Test-InstalledToast {
+    $probe = @'
+$ErrorActionPreference = 'Stop'
+$sender = 'tech.salesof.connect'
+$stage = 'projection'
+$toast = $null
+try {
+    $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+    $null = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]
+    $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+    $stage = 'sender'
+    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($sender)
+    $stage = 'setting'
+    try { $state = $notifier.Setting.ToString() }
+    catch {
+        if ($_.Exception.GetBaseException().HResult -ne -2147023728) { throw }
+        $state = 'MissingRow'
+    }
+    Write-Output "WinRT installed sender setting = $state"
+    if ($state -notin 'Enabled', 'MissingRow') { exit 0 }
+    $stage = 'document'
+    $doc = [Windows.Data.Xml.Dom.XmlDocument]::new()
+    $doc.LoadXml('<toast><visual><binding template=''ToastGeneric''><text>SOFT.Connect</text><text>Installer check</text></binding></visual><audio silent=''true''/></toast>')
+    $toast = [Windows.UI.Notifications.ToastNotification]::new($doc)
+    $toast.Tag = 'install-test'
+    $stage = 'show'
+    $notifier.Show($toast)
+    Write-Output 'WinRT installed sender Show returned successfully'
+    Start-Sleep -Milliseconds 800
+    $stage = 'history'
+    $history = [Windows.UI.Notifications.ToastNotificationManager]::History
+    $seen = @($history.GetHistory($sender) | Where-Object Tag -eq 'install-test').Count
+    Write-Output "WinRT matching history items = $seen"
+} catch {
+    $hr = '{0:X8}' -f $_.Exception.GetBaseException().HResult
+    Write-Output "WinRT installed sender probe stopped at $stage HRESULT=$hr"
+    if ($stage -eq 'projection' -or $stage -eq 'document') { exit 1 }
+    # Hosted Windows Server can lack a user notification platform.
+    if ($hr -notin '803E0105', '80070422', '800706BA', '80070424') { exit 1 }
+} finally {
+    if ($toast) {
+        try { $notifier.Hide($toast) } catch {}
+    }
+}
+'@
+    & powershell.exe -NoProfile -NonInteractive -Command $probe
+    if ($LASTEXITCODE) { throw 'Installed Windows notification probe failed' }
+}
+
 $markers = @()
 $null = New-Item -ItemType Directory -Path $root
 try {
@@ -123,6 +174,7 @@ try {
     # No restart or user arguments. Never launch the installed application.
     Invoke-SilentPackage $setup.FullName "/S /D=$destination"
     Assert-Sender $true
+    Test-InstalledToast
     # Simulate an older installation with shortcuts but no sender metadata.
     # Preflight rejects existing registrations and Assert-Sender verified ownership.
     Remove-Item -LiteralPath $senderKey

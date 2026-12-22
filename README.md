@@ -6,6 +6,8 @@ The Windows and macOS shell loads the hosted SOFT.Connect interface in a system 
 
 - Hosts a custom window frame, Windows Jump List, macOS Dock menu and native full screen. On a Mac use the green button or Control + Command + F.
 - Integrates notifications, incoming calls, launch at sign-in, and optional pointer overlays while presenting.
+- Checks the Windows sender with the same identity used for delivery. A missing settings row can be created by the first system toast. Explicit Windows and organization restrictions remain in effect.
+- Holds only the latest link or menu selection in memory while navigation is blocked, for up to 30 seconds. Signing out clears a pending selection.
 - Supports app banners independently of system notifications. Calls still respect the operating system's notification settings.
 - On Windows, setup and updates register the per-user sender even when shortcuts are skipped. Uninstall removes this installation's registration and leaves the user's notification choices alone. The Windows preview checks the foreground window, including keyboard focus inside WebView2.
 - Lets the active user test the selected notification style in a focused window. A preview uses fixed local text, has no inbox identifier, and never opens a link.

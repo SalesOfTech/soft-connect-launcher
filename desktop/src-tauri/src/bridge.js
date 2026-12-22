@@ -4,7 +4,14 @@
   const send = async signal => {
     try {
       return await window.__TAURI_INTERNALS__.invoke('desktop_signal', { signal })
-    } catch { return false }
+    } catch (reason) {
+      // Only a permission decision may return a bounded diagnostic. Never
+      // forward a raw IPC error, or use a truthy error for other commands.
+      if (signal.type === 'permission' && typeof reason === 'string' &&
+          (/^W-(INIT|SENDER|SETTING)-[0-9A-F]{8}$/.test(reason) ||
+           ['app', 'system', 'policy', 'manifest', 'unavailable'].includes(reason))) return reason
+      return false
+    }
   }
   let permissionGeneration = 0
   let status = Promise.resolve(false)
@@ -65,9 +72,7 @@
           if (enabled && generation === permissionGeneration) {
             const detail = { enabled: allowed === true }
             if (!detail.enabled && !custom && window.softDesktop.platform === 'windows-x86_64') {
-              const reason = await feature({ type: 'notification-status' })
-              if (generation !== permissionGeneration) return
-              detail.reason = ['app', 'system', 'policy'].includes(reason) ? reason : 'unavailable'
+              detail.reason = typeof allowed === 'string' ? allowed : 'session'
             }
             window.dispatchEvent(new CustomEvent('connect:desktop-permission', { detail }))
           }

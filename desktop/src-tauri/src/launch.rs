@@ -1,13 +1,63 @@
-use std::{fs, path::Path, sync::Mutex};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use tauri::{AppHandle, Builder, Manager, WebviewWindow, Wry};
 #[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt;
 
-// Keep only the most recent explicit destination while the web app is starting,
-// signing in or protecting a draft. Never persist URLs or send arbitrary OS input.
-#[derive(Default)]
-struct PendingLink(Mutex<Option<Destination>>);
+const NAVIGATION_TTL: Duration = Duration::from_secs(30);
+
+enum Command {
+    Link(Destination),
+    Section(&'static str),
+}
+
+// Links and menu commands share one slot under the staff session lock. Only the
+// most recent choice can run, including during sign-in or while editing a draft.
+pub(super) struct PendingNavigation {
+    command: Command,
+    deadline: Instant,
+    expires_at: u128,
+}
+
+fn unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+impl PendingNavigation {
+    fn new(command: Command) -> Self {
+        Self {
+            command,
+            deadline: Instant::now() + NAVIGATION_TTL,
+            expires_at: unix_ms() + NAVIGATION_TTL.as_millis(),
+        }
+    }
+
+    fn expired(&self, now: Instant, wall_ms: u128) -> bool {
+        now >= self.deadline || wall_ms >= self.expires_at
+    }
+
+    fn script(&self, now: Instant, wall_ms: u128) -> String {
+        let (event, detail) = match &self.command {
+            Command::Link(link) => ("connect:desktop-link", link.detail()),
+            Command::Section(name) => ("connect:desktop-section", serde_json::json!(name)),
+        };
+        // Keep v1 detail intact. New pages also use the original deadline while
+        // a modal is open. Check it in JS too, in case the webview was asleep.
+        // A backwards wall-clock adjustment must not renew the time spent here.
+        let remaining = self.deadline.saturating_duration_since(now);
+        let expires = self.expires_at.min(wall_ms + remaining.as_millis());
+        format!(
+            "if(Date.now() < {expires}) window.dispatchEvent(Object.assign(new CustomEvent('{event}',{{detail:{detail}}}),{{connectExpiresAt:{expires}}}))"
+        )
+    }
+}
 
 struct Destination {
     path: String,
@@ -84,9 +134,7 @@ fn argument(args: &[String]) -> Option<Destination> {
 pub(super) fn install(builder: Builder<Wry>) -> Builder<Wry> {
     // The signed installer / app bundle owns scheme registration. Don't claim a
     // global URL handler at runtime or expose either plugin to remote JavaScript.
-    let builder = builder
-        .manage(PendingLink::default())
-        .plugin(tauri_plugin_deep_link::init());
+    let builder = builder.plugin(tauri_plugin_deep_link::init());
     #[cfg(not(windows))]
     let builder = builder.plugin(
         tauri_plugin_autostart::Builder::new()
@@ -104,7 +152,7 @@ pub(super) fn setup(app: &AppHandle) {
         fn receive(app: &AppHandle, urls: &[url::Url]) {
             if let [url] = urls {
                 if let Some(path) = route(url.as_str()) {
-                    enqueue(app, path);
+                    enqueue(app, Command::Link(path));
                 }
             }
         }
@@ -129,16 +177,23 @@ pub(super) fn setup(app: &AppHandle) {
 }
 
 pub(super) fn from_args(app: &AppHandle, args: &[String]) -> bool {
-    let Some(path) = argument(args) else {
+    if let Some(link) = argument(args) {
+        enqueue(app, Command::Link(link));
+    } else if let Some(name) = crate::section_args(args) {
+        open_section(app, name);
+    } else {
         return false;
-    };
-    enqueue(app, path);
+    }
     true
 }
 
-fn enqueue(app: &AppHandle, destination: Destination) {
-    if let Ok(mut pending) = app.state::<PendingLink>().0.lock() {
-        *pending = Some(destination);
+pub(super) fn open_section(app: &AppHandle, name: &'static str) {
+    enqueue(app, Command::Section(name));
+}
+
+fn enqueue(app: &AppHandle, command: Command) {
+    if let Ok(mut session) = app.state::<crate::Shell>().0.lock() {
+        session.navigation = Some(PendingNavigation::new(command));
     }
     crate::foreground(app);
     if let Some(window) = app.get_webview_window("main") {
@@ -177,9 +232,16 @@ pub(super) fn initial_home(app: &AppHandle) -> &'static str {
         .path()
         .app_config_dir()
         .is_ok_and(|dir| uses_proxy(&dir));
-    let pending = app.state::<PendingLink>();
-    let current = pending.0.lock().ok();
-    startup_url(current.as_deref().and_then(Option::as_ref), proxy)
+    let shell = app.state::<crate::Shell>();
+    let session = shell.0.lock().ok();
+    let link = session
+        .as_ref()
+        .and_then(|s| s.navigation.as_ref())
+        .and_then(|pending| match &pending.command {
+            Command::Link(link) if !pending.expired(Instant::now(), unix_ms()) => Some(link),
+            _ => None,
+        });
+    startup_url(link, proxy)
 }
 
 fn startup_url(destination: Option<&Destination>, remembered_proxy: bool) -> &'static str {
@@ -199,30 +261,45 @@ pub(super) fn staff_ready(app: &AppHandle, page: &url::Url) {
 }
 
 pub(super) fn dispatch(window: &WebviewWindow) {
-    let links = window.state::<PendingLink>();
-    if !links.0.lock().is_ok_and(|pending| pending.is_some())
-        || window.label() != "main"
-        || !window.url().is_ok_and(|url| crate::trusted(&url))
+    if window.label() != "main"
+        || !window
+            .state::<crate::Shell>()
+            .0
+            .lock()
+            .is_ok_and(|s| s.navigation.is_some())
     {
         return;
     }
-    let session = window.state::<crate::Shell>();
-    if !session.0.lock().is_ok_and(|s| s.fresh() && !s.blocked) {
-        return;
-    }
-    let Some(destination) = links.0.lock().ok().and_then(|mut link| link.take()) else {
+    // Recheck the page and the current slot on the UI thread, not when the
+    // callback is queued. A failed submission cannot resurrect a cleared link.
+    let view = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if !view.url().is_ok_and(|url| crate::trusted(&url)) {
+            return;
+        }
+        let shell = view.state::<crate::Shell>();
+        let Ok(mut session) = shell.0.lock() else {
+            return;
+        };
+        deliver(&mut session, Instant::now(), unix_ms(), |script| {
+            view.eval(script).is_ok()
+        });
+    });
+}
+
+fn deliver(
+    session: &mut crate::Session,
+    now: Instant,
+    wall_ms: u128,
+    submit: impl FnOnce(String) -> bool,
+) {
+    let Some(pending) = session.navigation.as_ref() else {
         return;
     };
-    let detail = destination.detail();
-    if window
-        .eval(format!(
-            "window.dispatchEvent(new CustomEvent('connect:desktop-link',{{detail:{detail}}}))"
-        ))
-        .is_err()
+    if pending.expired(now, wall_ms)
+        || (session.fresh() && !session.blocked && submit(pending.script(now, wall_ms)))
     {
-        if let Ok(mut pending) = links.0.lock() {
-            pending.get_or_insert(destination);
-        }
+        session.navigation = None;
     }
 }
 
@@ -322,6 +399,82 @@ pub(super) fn autostart(_: &AppHandle, enabled: Option<bool>) -> Result<bool, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_navigation_expires_on_timeout_or_sleep_even_while_blocked() {
+        assert_eq!(NAVIGATION_TTL, Duration::from_secs(30));
+        // Either clock reaching the boundary suffices, even if the other lags.
+        for (monotonic_lag, wall_lag) in [(0, 1_u128), (1, 0)] {
+            let pending = PendingNavigation::new(Command::Section("tasks"));
+            let now = pending.deadline - Duration::from_millis(monotonic_lag);
+            let wall = pending.expires_at - wall_lag;
+            let mut session = crate::Session {
+                navigation: Some(pending),
+                ..Default::default()
+            };
+            deliver(&mut session, now, wall, |_| panic!("expired command"));
+            assert!(session.navigation.is_none());
+        }
+    }
+
+    #[test]
+    fn only_the_last_command_runs_once_and_a_retry_keeps_its_deadline() {
+        let link = route("softconnect://open/tasks/42").unwrap();
+        let mut session = crate::Session {
+            staff: true,
+            last: Some(Instant::now()),
+            blocked: true,
+            navigation: Some(PendingNavigation::new(Command::Link(link))),
+            ..Default::default()
+        };
+        deliver(&mut session, Instant::now(), unix_ms(), |_| panic!("blocked"));
+        assert!(session.navigation.is_some());
+        let newer = PendingNavigation::new(Command::Section("voice"));
+        let expires = newer.expires_at;
+        let now = newer.deadline - Duration::from_millis(1);
+        session.navigation = Some(newer);
+        session.blocked = false;
+        deliver(&mut session, now, expires - 1, |_| false);
+        assert_eq!(session.navigation.as_ref().unwrap().expires_at, expires);
+        deliver(&mut session, now, expires - 1, |script| {
+            assert!(script.contains("connect:desktop-section"));
+            assert!(script.contains(r#"detail:"voice""#));
+            assert!(script.contains(&format!("connectExpiresAt:{expires}")));
+            true
+        });
+        assert!(session.navigation.is_none());
+        deliver(&mut session, now, expires - 1, |_| panic!("duplicate"));
+    }
+
+    #[test]
+    fn initial_login_preserves_a_link_but_logout_discards_both_kinds_of_command() {
+        for command in [
+            Command::Link(route("softconnect://open/tickets/7").unwrap()),
+            Command::Section("chats"),
+        ] {
+            let mut session = crate::Session {
+                navigation: Some(PendingNavigation::new(command)),
+                blocked: false,
+                ..Default::default()
+            };
+            session.leave_staff();
+            deliver(&mut session, Instant::now(), unix_ms(), |_| {
+                panic!("signed out")
+            });
+            session.staff = true;
+            deliver(&mut session, Instant::now(), unix_ms(), |_| {
+                panic!("no heartbeat")
+            });
+            assert!(session.navigation.is_some());
+            session.last = Some(Instant::now());
+            session.leave_staff();
+            session.staff = true;
+            deliver(&mut session, Instant::now(), unix_ms(), |_| {
+                panic!("next user")
+            });
+            assert!(session.navigation.is_none());
+        }
+    }
 
     #[test]
     fn links_allow_only_internal_views_and_canonical_numeric_ids() {

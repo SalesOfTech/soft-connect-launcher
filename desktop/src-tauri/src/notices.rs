@@ -4,12 +4,12 @@ pub fn init() {
     platform::init();
 }
 
-pub fn permission(request: bool) -> bool {
-    platform::permission(request)
+pub fn permission(request: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    return platform::permission(request);
+    #[cfg(not(windows))]
+    platform::permission(request).then_some(()).ok_or_else(|| "denied".into())
 }
-
-#[cfg(windows)]
-pub use platform::status;
 
 pub fn show(
     _app: &tauri::AppHandle,
@@ -120,32 +120,59 @@ mod platform {
         clear_call();
     }
 
-    fn setting() -> &'static str {
-        match notifier().and_then(|n| n.Setting()) {
-            Ok(NotificationSetting::Enabled) => "enabled",
-            Ok(NotificationSetting::DisabledForApplication) => "app",
-            Ok(NotificationSetting::DisabledForUser) => "system",
-            Ok(NotificationSetting::DisabledByGroupPolicy) => "policy",
-            _ => "unavailable",
+    fn fault(stage: &str, error: windows::core::Error) -> String {
+        format!("W-{stage}-{:08X}", error.code().0 as u32)
+    }
+
+    fn setting(value: Result<NotificationSetting>) -> std::result::Result<(), String> {
+        match value {
+            Ok(NotificationSetting::Enabled) => Ok(()),
+            Ok(NotificationSetting::DisabledForApplication) => Err("app".into()),
+            Ok(NotificationSetting::DisabledForUser) => Err("system".into()),
+            Ok(NotificationSetting::DisabledByGroupPolicy) => Err("policy".into()),
+            Ok(NotificationSetting::DisabledByManifest) => Err("manifest".into()),
+            // A new unpackaged sender may not have a settings row until its first
+            // toast. Only a missing row on an existing notifier gets this path.
+            // Show still runs through Windows with our original ID and policy.
+            Err(error) if error.code().0 as u32 == 0x80070490 => Ok(()),
+            Err(error) => Err(fault("SETTING", error)),
+            _ => Err("unavailable".into()),
         }
     }
 
-    pub fn status() -> &'static str {
-        let Ok(_apartment) = Apartment::enter() else {
-            return "unavailable";
-        };
-        setting()
+    fn check() -> std::result::Result<(), String> {
+        let sender = notifier().map_err(|error| fault("SENDER", error))?;
+        setting(sender.Setting())
     }
 
-    pub fn permission(_request: bool) -> bool {
-        status() == "enabled"
+    pub fn permission(_request: bool) -> std::result::Result<(), String> {
+        let _apartment = Apartment::enter().map_err(|error| fault("INIT", error))?;
+        check()
+    }
+
+    #[test]
+    fn missing_sender_preferences_do_not_block_the_first_toast() {
+        use windows::core::{Error, HRESULT};
+        assert!(setting(Ok(NotificationSetting::Enabled)).is_ok());
+        let missing = Error::from_hresult(HRESULT(0x80070490u32 as i32));
+        assert!(setting(Err(missing)).is_ok());
+        let denied = Error::from_hresult(HRESULT(0x80070005u32 as i32));
+        assert_eq!(setting(Err(denied)).unwrap_err(), "W-SETTING-80070005");
+        for (value, reason) in [
+            (NotificationSetting::DisabledForApplication, "app"),
+            (NotificationSetting::DisabledForUser, "system"),
+            (NotificationSetting::DisabledByGroupPolicy, "policy"),
+            (NotificationSetting::DisabledByManifest, "manifest"),
+        ] {
+            assert_eq!(setting(Ok(value)).unwrap_err(), reason);
+        }
     }
 
     pub fn show(key: u64, call: bool, body: &str, accept: &str, decline: &str) -> bool {
         let Ok(_apartment) = Apartment::enter() else {
             return false;
         };
-        if setting() != "enabled" {
+        if check().is_err() {
             return false;
         }
         if call {

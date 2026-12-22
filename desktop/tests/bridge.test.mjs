@@ -83,11 +83,14 @@ test('custom delivery is explicit and the previous system request remains the de
   }
 })
 
-test('Windows distinguishes sender errors and ignores an old diagnosis after switching to Connect', async () => {
+test('Windows uses one decision and ignores a late fault after switching to Connect', async () => {
   const pending = Promise.withResolvers()
   let queries = 0
   const window = load(signal => {
-    if (signal.type === 'notification-status') return ++queries === 1 ? 'policy' : pending.promise
+    if (signal.type === 'permission' && !signal.custom) {
+      if (++queries === 1) throw 'policy'
+      return pending.promise
+    }
     return signal.type === 'status' || signal.custom
   })
   const results = []
@@ -99,10 +102,31 @@ test('Windows distinguishes sender errors and ignores an old diagnosis after swi
   bridge.setNotifications(true, true)
   await tick()
   bridge.setNotifications(true, false, true)
-  pending.resolve('app')
+  pending.reject('app')
   await tick()
   assert.equal(queries, 2)
   assert.deepEqual(results, [{ enabled: false, reason: 'policy' }, { enabled: true }])
+})
+
+test('Windows only exposes a known reason or numeric stage code for the exact failed request', async () => {
+  const decisions = ['W-SETTING-80070005', 'manifest', 'unexpected IPC text', false, true]
+  const calls = []
+  const window = load(signal => {
+    calls.push(signal.type)
+    if (signal.type === 'status') return true
+    const decision = decisions.shift()
+    if (typeof decision === 'string') throw decision
+    return decision
+  })
+  const results = []
+  window.addEventListener('connect:desktop-permission', event => results.push(event.detail.reason ?? event.detail.enabled))
+  window.softDesktop.setStatus({ staff: true, blocked: false, unread: 0 })
+  for (let n = 0; n < 5; n++) {
+    window.softDesktop.setNotifications(true, true)
+    await tick()
+  }
+  assert.deepEqual(calls, ['status', ...Array(5).fill('permission')])
+  assert.deepEqual(results, ['W-SETTING-80070005', 'manifest', 'session', 'session', true])
 })
 
 test('Windows opens only its fixed notification settings after session status', async () => {
