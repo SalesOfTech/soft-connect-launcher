@@ -77,6 +77,32 @@ fn toggle_fullscreen(main: &WebviewWindow, entering: bool) {
     );
 }
 
+#[cfg(target_os = "macos")]
+fn settled_size(main: &WebviewWindow, fullscreen: bool) -> tauri::PhysicalSize<u32> {
+    // AppKit can still be resizing the frame after the decoration flag changes
+    // or a fullscreen notification arrives. Compare two stable geometries.
+    let start = Instant::now();
+    let mut since = start;
+    let mut last = None;
+    loop {
+        let outer = main.outer_size().unwrap();
+        let inner = main.inner_size().unwrap();
+        let scale = main.scale_factor().unwrap();
+        let full = main.is_fullscreen().unwrap();
+        let decorated = main.is_decorated().unwrap();
+        let state = (outer, inner, scale, full, decorated);
+        if last != Some(state) {
+            eprintln!("window state (outer, inner, scale, fullscreen, decorated) = {state:?}");
+            last = Some(state);
+            since = Instant::now();
+        } else if full == fullscreen && !decorated && since.elapsed() >= Duration::from_millis(400) {
+            return outer;
+        }
+        assert!(start.elapsed() < Duration::from_secs(12), "unstable frame, expected fullscreen={fullscreen}, last={state:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn exercise(app: &AppHandle, main: &WebviewWindow) {
     use frame::{handle, Action};
 
@@ -86,6 +112,7 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
     wait_for("native title bar remained", || {
         !main.is_decorated().unwrap()
     });
+    #[cfg(windows)]
     let original = main.outer_size().unwrap();
 
     #[cfg(target_os = "macos")]
@@ -100,18 +127,16 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
             "missing fullscreen command in View"
         );
         assert!(!main.is_fullscreen().unwrap());
+        let original = settled_size(main, false);
         toggle_fullscreen(main, true);
-        wait_for("window did not enter fullscreen", || {
-            let size = main.outer_size().unwrap();
-            main.is_fullscreen().unwrap()
-                && size.width > original.width
-                && size.height > original.height
-        });
+        wait_for("window did not enter fullscreen", || main.is_fullscreen().unwrap());
+        let size = settled_size(main, true);
+        assert!(size.width > original.width && size.height > original.height);
         assert!(handle(main, Action::Full));
         toggle_fullscreen(main, false);
-        wait_for("window did not leave fullscreen", || {
-            !main.is_fullscreen().unwrap() && main.outer_size().unwrap() == original
-        });
+        wait_for("fullscreen flag remained set after did-exit", || !main.is_fullscreen().unwrap());
+        let restored = settled_size(main, false);
+        assert_eq!(restored, original, "restored window size changed");
     }
     #[cfg(windows)]
     {
