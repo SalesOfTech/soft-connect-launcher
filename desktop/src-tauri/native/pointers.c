@@ -127,15 +127,24 @@ static void CALLBACK expire_pointers(HWND window, UINT message, UINT_PTR id, DWO
     if (id == expiry_timer && GetTickCount64() - last_update >= 2400) soft_connect_pointers_clear();
 }
 
+static int single_active_display(void) {
+    // Mirrored outputs can share one logical monitor. Query the actual paths
+    // because GetDisplayConfigBufferSizes may overestimate their count.
+    DISPLAYCONFIG_PATH_INFO path;
+    DISPLAYCONFIG_MODE_INFO modes[3];
+    UINT32 path_count = 1, mode_count = (UINT32)ARRAYSIZE(modes);
+    return GetSystemMetrics(SM_CMONITORS) == 1 &&
+        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, &path, &mode_count, modes, NULL) == ERROR_SUCCESS &&
+        path_count == 1;
+}
+
 int32_t soft_connect_pointers_render(uint32_t width, uint32_t height,
                                     const SoftConnectPointer *points, size_t count) {
-    UINT32 paths = 0, modes = 0;
     POINT origin = {0,0};
     MONITORINFO info = {0};
     info.cbSize = sizeof(info);
-    if (count > SOFT_CONNECT_POINTER_LIMIT || GetSystemMetrics(SM_CMONITORS) != 1 ||
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS ||
-        paths != 1 || !GetMonitorInfoW(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &info)) return 0;
+    if (count > SOFT_CONNECT_POINTER_LIMIT || !single_active_display() ||
+        !GetMonitorInfoW(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &info)) return 0;
     const RECT bounds = info.rcMonitor;
     const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
     if (!soft_connect_same_aspect(width, height, w, h)) return 0;

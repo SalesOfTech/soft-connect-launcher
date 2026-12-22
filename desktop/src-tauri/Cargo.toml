@@ -1,6 +1,6 @@
 [package]
 name = "soft-connect"
-version = "0.1.7"
+version = "0.1.8"
 description = "SOFT.Connect staff desktop client"
 authors = ["SalesOfTech"]
 edition = "2021"
