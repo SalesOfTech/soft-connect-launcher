@@ -47,6 +47,7 @@ enum Stage {
     UnexpectedNavigation = 47,
     NavigationFailed = 48,
     ProfileCleanup = 49,
+    ControllerTimeout = 50,
 }
 
 // This one-shot helper owns one STA. WM_TIMER and all WebView2 callbacks
@@ -112,7 +113,12 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     respond(reply, false);
                 }
             }
-            WM_TIMER if w.0 == STARTUP => PostQuitMessage(FALLBACK),
+            WM_TIMER if w.0 == STARTUP => {
+                if matches!(STEP.get(), Stage::Controller) {
+                    STEP.set(Stage::ControllerTimeout);
+                }
+                PostQuitMessage(FALLBACK);
+            }
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
     }
@@ -331,7 +337,9 @@ unsafe fn run(hwnd: HWND, content: String, data: &HSTRING, mode: Mode) -> Result
         }
         Some(channel)
     };
-    if SetTimer(Some(hwnd), STARTUP, 9000, None) == 0 {
+    // Cold WebView2 profiles can take more than nine seconds to initialize.
+    // The parent has a separate deadline for a hung helper (wizard.cpp).
+    if SetTimer(Some(hwnd), STARTUP, 20_000, None) == 0 {
         return Ok(FALLBACK);
     }
     let saved = Rc::new(RefCell::new(None));

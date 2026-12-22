@@ -313,7 +313,7 @@ const wchar_t* begin(HWND owner, const wchar_t* action, const wchar_t* language)
     app.owner = owner;
     app.install = !wcscmp(action, L"install");
     Line line{};
-    if (!startChild(language) || !receive(line, GetTickCount64() + 15000)
+    if (!startChild(language) || !receive(line, GetTickCount64() + 25000)
         || strcmp(line, "ready") || !receive(line)) return L"native";
     if (!strcmp(line, "cancel")) return L"cancel";
     if (strcmp(line, "proceed") || !running()

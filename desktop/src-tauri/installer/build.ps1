@@ -24,7 +24,8 @@ if ($LASTEXITCODE) { throw 'Connect setup prompt build failed' }
 $helper = Join-Path $output "$Target\release\connect-setup-prompt.exe"
 $check = Start-Process -FilePath $helper -ArgumentList '--self-test' -PassThru
 try {
-    if (!$check.WaitForExit(20000)) {
+    # Allow startup, browser shutdown and temporary profile removal.
+    if (!$check.WaitForExit(40000)) {
         $check.Kill()
         throw 'Connect setup prompt self-test timed out'
     }
@@ -52,6 +53,7 @@ try {
             47 = 'unexpected navigation'
             48 = 'failed navigation'
             49 = 'temporary profile still locked after WebView2 shutdown'
+            50 = 'browser controller startup timeout'
         }
         $stage = $stages[$check.ExitCode]
         throw "Connect setup prompt self-test failed ($($check.ExitCode)) $stage"
