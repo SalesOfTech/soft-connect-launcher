@@ -146,9 +146,11 @@ test('the v1 bridge exposes only available typed operations and ignores extra ba
   assert.equal(await bridge.resources(), null)
   bridge.setStatus({ staff: true, blocked: false, unread: 2 })
   await bridge.customNotice({ id: 33, tone: 'soft', volume: 70, url: 'https://untrusted.invalid', body: 'private' })
+  assert.equal(await bridge.previewNotice({ custom: true, tone: 'soft', volume: 45, id: 33, body: 'private' }), true)
   await bridge.resources()
   await bridge.setAutostart(false)
   assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(1))), [
-    { type: 'banner', id: 33, tone: 'soft', volume: 70 }, { type: 'resources' }, { type: 'startup', enabled: false },
+    { type: 'banner', id: 33, tone: 'soft', volume: 70 }, { type: 'preview-notice', custom: true, tone: 'soft', volume: 45 },
+    { type: 'resources' }, { type: 'startup', enabled: false },
   ])
 })

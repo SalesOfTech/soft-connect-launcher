@@ -46,6 +46,7 @@
       customNotice: ({ id, tone, volume }) => feature({ type: 'banner', id, tone, volume }),
       customNoticePermission: true,
       previewSound: ({ tone, volume }) => feature({ type: 'sound', tone, volume }),
+      previewNotice: ({ custom, tone, volume }) => feature({ type: 'preview-notice', custom, tone, volume }),
       nativeUpdatePrompt: true,
       setStatus({ blocked, staff, unread }) {
         const now = Date.now()

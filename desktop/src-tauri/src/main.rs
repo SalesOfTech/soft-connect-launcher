@@ -95,6 +95,7 @@ enum Signal {
 enum Target {
     Inbox(u32),
     Call(u32, CallKind),
+    Preview,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -110,6 +111,7 @@ impl Delivery {
         match target {
             Target::Call(..) => !banner,
             Target::Inbox(_) => banner || self == Self::System,
+            Target::Preview => banner == (self == Self::Connect),
         }
     }
 }
@@ -126,6 +128,7 @@ struct Session {
     next: u64,
     pending: VecDeque<(u64, Target)>,
     last_notice: Option<Instant>,
+    last_preview: Option<Instant>,
     badge: u32,
     ring_at: Option<Instant>,
     section: Option<&'static str>,
@@ -148,6 +151,7 @@ impl Default for Session {
                 .as_nanos() as u64,
             pending: VecDeque::new(),
             last_notice: None,
+            last_preview: None,
             badge: 0,
             ring_at: None,
             section: None,
@@ -169,17 +173,29 @@ impl Session {
     fn clear_ring(&mut self) {
         self.ring_at = None;
         self.pending
-            .retain(|(_, target)| matches!(target, Target::Inbox(_)));
+            .retain(|(_, target)| !matches!(target, Target::Call(..)));
     }
     fn reserve(&mut self, target: Target, banner: bool) -> Option<u64> {
         if !self.delivery?.permits(target, banner)
             || !self.fresh()
-            || self.pending.iter().any(|(_, t)| *t == target)
+            || (target != Target::Preview && self.pending.iter().any(|(_, t)| *t == target))
         {
             return None;
         }
         match target {
             Target::Inbox(0) | Target::Call(0, _) => return None,
+            Target::Preview => {
+                // A dismissed preview has no inbox record or open callback.
+                // Retire its handle and keep the real delivery budget separate.
+                if self
+                    .last_preview
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                {
+                    return None;
+                }
+                self.last_preview = Some(Instant::now());
+                self.pending.retain(|(_, t)| *t != Target::Preview);
+            }
             Target::Inbox(_) => {
                 if self
                     .last_notice
@@ -340,6 +356,7 @@ fn activate(key: u64, action: Option<&str>) {
     // Numeric ids are opaque to the OS. The SPA always resolves live access
     // or the exact outstanding invitation again before it navigates.
     let (event, detail) = match target {
+        Target::Preview => return,
         Target::Inbox(id) => ("connect:desktop-open", serde_json::json!({"id":id})),
         Target::Call(id, kind) => (
             "connect:incoming",
@@ -368,6 +385,12 @@ enum Feature {
         overlay: pointers::Overlay,
     },
     Sound {
+        tone: banners::Tone,
+        volume: u8,
+    },
+    #[serde(rename = "preview-notice")]
+    PreviewNotice {
+        custom: bool,
         tone: banners::Tone,
         volume: u8,
     },
@@ -420,6 +443,13 @@ async fn desktop_feature(window: WebviewWindow, request: Feature) -> Option<serd
         }
         Feature::Banner { id, tone, volume } if volume <= 100 => {
             ok(deliver(&window, Target::Inbox(id), Some((tone, volume))).await)
+        }
+        Feature::PreviewNotice {
+            custom,
+            tone,
+            volume,
+        } if volume <= 100 => {
+            ok(deliver(&window, Target::Preview, custom.then_some((tone, volume))).await)
         }
         _ => None,
     }
@@ -549,7 +579,11 @@ async fn deliver(
     target: Target,
     banner: Option<(banners::Tone, u8)>,
 ) -> bool {
-    if window.is_visible().unwrap_or(true) && window.is_focused().unwrap_or(true) {
+    if target == Target::Preview {
+        if !window.is_visible().unwrap_or(false) || !window.is_focused().unwrap_or(false) {
+            return false;
+        }
+    } else if window.is_visible().unwrap_or(true) && window.is_focused().unwrap_or(true) {
         return false;
     }
     let app = window.app_handle().clone();
@@ -573,15 +607,23 @@ async fn deliver(
         {
             return false;
         }
+        let text = label(
+            lang,
+            match target {
+                Target::Preview => "preview",
+                Target::Call(..) => "call",
+                Target::Inbox(_) => "message",
+            },
+        );
         let ok = match banner {
-            Some((tone, volume)) => banners::show(&app, key, label(lang, "message"), tone, volume),
+            Some((tone, volume)) => banners::show(&app, key, text, tone, volume),
             // Both native platforms check current OS permission before showing
             // a toast, including a call while Connect banners are enabled.
             None => notices::show(
                 &app,
                 key,
                 call,
-                label(lang, if call { "call" } else { "message" }),
+                text,
                 label(lang, "accept"),
                 label(lang, "decline"),
             ),
@@ -908,6 +950,38 @@ mod tests {
             assert!(serde_json::from_str::<Signal>(raw).is_err());
         }
     }
+    #[test]
+    fn preview_is_scoped_to_delivery_and_never_reserves_a_real_id() {
+        let mut s = Session {
+            staff: true,
+            last: Some(Instant::now()),
+            ..Session::default()
+        };
+        assert_eq!(s.reserve(Target::Preview, false), None);
+        s.delivery = Some(Delivery::System);
+        assert_eq!(s.reserve(Target::Preview, true), None);
+        let first = s.reserve(Target::Preview, false).unwrap();
+        assert_eq!(s.reserve(Target::Preview, false), None);
+        let normal = s.reserve(Target::Inbox(42), false).unwrap();
+        s.clear_ring();
+        s.last_preview = Some(Instant::now() - Duration::from_secs(6));
+        let second = s.reserve(Target::Preview, false).unwrap();
+        assert_eq!(s.take(first), None);
+        assert_eq!(s.take(second), Some(Target::Preview));
+        assert_eq!(s.take(normal), Some(Target::Inbox(42)));
+        s.clear();
+        s.delivery = Some(Delivery::Connect);
+        s.last_preview = None;
+        assert_eq!(s.reserve(Target::Preview, false), None);
+        let key = s.reserve(Target::Preview, true).unwrap();
+        s.clear();
+        assert_eq!(s.take(key), None);
+        assert!(serde_json::from_str::<Feature>(
+            r#"{"type":"preview-notice","tone":"soft","volume":50,"custom":true,"id":1}"#
+        )
+        .is_err());
+    }
+
     #[test]
     fn custom_permission_is_explicit_and_never_activates_system_messages() {
         let legacy = r#"{"type":"permission","enabled":true,"request":false,"generation":1}"#;
