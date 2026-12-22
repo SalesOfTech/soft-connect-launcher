@@ -62,6 +62,33 @@ fn current(app: &AppHandle, key: u64) -> bool {
             .is_ok_and(|s| s.fresh() && s.pending.iter().any(|(id, _)| *id == key))
 }
 
+// Tao only honors focused(false) during creation. A later show() on a hidden
+// window calls SW_SHOW, which can take focus even with WS_EX_NOACTIVATE.
+#[cfg(windows)]
+fn reveal(view: &tauri::WebviewWindow, key: u64) -> Result<(), &'static str> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
+    }
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    let banner = view.clone();
+    view.run_on_main_thread(move || {
+        if current(banner.app_handle(), key) {
+            if let Ok(hwnd) = banner.hwnd() {
+                // The result is the *previous* visibility. The delivery
+                // worker checks actual visibility after this UI operation.
+                unsafe { ShowWindow(hwnd.0, SW_SHOWNOACTIVATE) };
+            }
+        }
+    })
+    .map_err(|_| "show")
+}
+
+#[cfg(not(windows))]
+fn reveal(view: &tauri::WebviewWindow, _key: u64) -> Result<(), &'static str> {
+    view.show().map_err(|_| "show")
+}
+
 // Called on the delivery worker, never on the event loop. Building a hidden
 // WebView is not proof that its local document loaded or the window appeared.
 pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume: u8) -> bool {
@@ -169,7 +196,7 @@ pub fn show(app: &AppHandle, key: u64, message: &'static str, tone: Tone, volume
         if !current(app, key) {
             return Err("retired");
         }
-        view.show().map_err(|_| "show")?;
+        reveal(&view, key)?;
         // ShowWindow can be queued on the UI thread after show() returns.
         let start = Instant::now();
         while !view.is_visible().map_err(|_| "visibility")? {

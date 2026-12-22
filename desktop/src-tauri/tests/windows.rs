@@ -104,6 +104,8 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
         assert!(banners::preview(banners::Tone::Chime, 0));
         assert!(banners::show(app, 3, "Preview", banners::Tone::Chime, 0));
         assert_eq!(frame::foreground(main), Some(true), "banner stole focus");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(frame::foreground(main), Some(true), "late focus change");
         banners::clear(app);
     }
     assert!(!main.is_decorated().unwrap());
