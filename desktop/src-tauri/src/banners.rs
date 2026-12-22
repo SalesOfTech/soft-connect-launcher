@@ -84,7 +84,24 @@ fn reveal(view: &tauri::WebviewWindow, key: u64) -> Result<(), &'static str> {
     .map_err(|_| "show")
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn reveal(view: &tauri::WebviewWindow, key: u64) -> Result<(), &'static str> {
+    extern "C" {
+        fn connect_reveal_banner(window: *mut std::ffi::c_void);
+    }
+    let banner = view.clone();
+    view.run_on_main_thread(move || {
+        if let Ok(window) = banner.ns_window() {
+            if current(banner.app_handle(), key) {
+                // The WebviewWindow owns this NSWindow throughout the UI callback.
+                unsafe { connect_reveal_banner(window) };
+            }
+        }
+    })
+    .map_err(|_| "show")
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn reveal(view: &tauri::WebviewWindow, _key: u64) -> Result<(), &'static str> {
     view.show().map_err(|_| "show")
 }

@@ -5,6 +5,32 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// Only the notice window is reordered. Showing or activating the application
+// here could also bring its hidden workspace back to the front.
+void connect_reveal_banner(void *raw) {
+    if (!raw || !NSThread.isMainThread) return;
+    NSWindow *banner = (__bridge NSWindow *)raw;
+    banner.animationBehavior = NSWindowAnimationBehaviorNone;
+    [banner orderFrontRegardless];
+}
+
+// Used by the native window smoke test. Arm before toggling the window and
+// complete on the next main queue turn, after AppKit has notified its delegate.
+bool connect_watch_fullscreen(void *raw, bool entering, void (*finished)(void)) {
+    if (!raw || !NSThread.isMainThread) return false;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSNotificationName name = entering ? NSWindowDidEnterFullScreenNotification
+                                       : NSWindowDidExitFullScreenNotification;
+    __block id observer = nil;
+    observer = [center addObserverForName:name object:(__bridge NSWindow *)raw
+                                    queue:nil usingBlock:^(NSNotification *note) {
+        [center removeObserver:observer];
+        observer = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ finished(); });
+    }];
+    return observer != nil;
+}
+
 // Copy the short PCM buffer before the caller returns. Never alter device volume.
 void connect_play_tone(const uint8_t *bytes, size_t count) {
     @autoreleasepool {

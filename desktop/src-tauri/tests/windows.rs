@@ -42,6 +42,41 @@ fn wait_for(description: &str, check: impl Fn() -> bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn toggle_fullscreen(main: &WebviewWindow, entering: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // This test toggles one main window serially. Unlike the Tao flag and
+    // frame size, AppKit's did-enter/did-exit notifications mark completion.
+    static FINISHED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn finished() {
+        FINISHED.store(true, Ordering::Release);
+    }
+    extern "C" {
+        fn connect_watch_fullscreen(
+            window: *mut std::ffi::c_void,
+            entering: bool,
+            finished: extern "C" fn(),
+        ) -> bool;
+    }
+    FINISHED.store(false, Ordering::Release);
+    let (armed, ready) = mpsc::sync_channel(1);
+    let window = main.clone();
+    main.run_on_main_thread(move || {
+        let watching = window.ns_window().is_ok_and(|ns| unsafe {
+            connect_watch_fullscreen(ns, entering, finished)
+        });
+        let _ = armed.try_send(watching);
+    })
+    .unwrap();
+    assert_eq!(ready.recv_timeout(Duration::from_secs(5)), Ok(true));
+    assert!(frame::handle(main, frame::Action::Fullscreen));
+    wait_for(
+        if entering { "missing did-enter fullscreen" } else { "missing did-exit fullscreen" },
+        || FINISHED.load(Ordering::Acquire),
+    );
+}
+
 fn exercise(app: &AppHandle, main: &WebviewWindow) {
     use frame::{handle, Action};
 
@@ -65,8 +100,7 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
             "missing fullscreen command in View"
         );
         assert!(!main.is_fullscreen().unwrap());
-        assert!(handle(main, Action::Fullscreen));
-        // Tao can update its flag before the native Spaces transition finishes.
+        toggle_fullscreen(main, true);
         wait_for("window did not enter fullscreen", || {
             let size = main.outer_size().unwrap();
             main.is_fullscreen().unwrap()
@@ -74,7 +108,7 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
                 && size.height > original.height
         });
         assert!(handle(main, Action::Full));
-        assert!(handle(main, Action::Fullscreen));
+        toggle_fullscreen(main, false);
         wait_for("window did not leave fullscreen", || {
             !main.is_fullscreen().unwrap() && main.outer_size().unwrap() == original
         });
@@ -126,6 +160,14 @@ fn exercise(app: &AppHandle, main: &WebviewWindow) {
     assert!(notice.is_visible().unwrap());
     assert!(!notice.is_decorated().unwrap());
     assert!(!main.is_visible().unwrap());
+    #[cfg(target_os = "macos")]
+    {
+        thread::sleep(Duration::from_millis(400));
+        assert!(notice.is_visible().unwrap(), "banner disappeared early");
+        assert!(!notice.is_focused().unwrap(), "banner took keyboard focus");
+        assert!(!main.is_visible().unwrap(), "banner reopened the workspace");
+        assert_eq!(frame::foreground(main), Some(false));
+    }
     banners::clear(app);
     wait_for("banner did not close", || {
         app.get_webview_window("notice-1").is_none()
