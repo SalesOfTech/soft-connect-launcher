@@ -11,6 +11,8 @@ mod offer;
 mod pointers;
 mod resources;
 mod shortcuts;
+#[cfg(target_os = "macos")]
+mod startup;
 mod updates;
 
 use serde::Deserialize;
@@ -512,7 +514,13 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> Result<bool, S
     let app = window.app_handle();
     let shell = app.state::<Shell>();
     Ok(match signal {
-        Signal::Frame { action } => frame::handle(&window, action),
+        Signal::Frame { action } => {
+            #[cfg(target_os = "macos")]
+            if matches!(&action, frame::Action::Ready) {
+                app.state::<startup::Startup>().document();
+            }
+            frame::handle(&window, action)
+        }
         Signal::Status {
             staff,
             blocked,
@@ -520,6 +528,14 @@ async fn desktop_signal(window: WebviewWindow, signal: Signal) -> Result<bool, S
             lang,
             agent,
         } => {
+            #[cfg(target_os = "macos")]
+            app.state::<startup::Startup>().ready();
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            if !staff && std::env::var_os("CONNECT_STARTUP_PROBE").is_some() {
+                // The disposable macOS runner starts with no account. A real
+                // heartbeat proves the hosted SPA mounted inside its WKWebView.
+                eprintln!("CONNECT_STARTUP_PROBE_READY");
+            }
             let count = if staff { unread } else { 0 };
             let (changed, badge_changed, staff_ready) = {
                 let Ok(mut s) = shell.0.lock() else {
@@ -798,6 +814,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     app.exit(0);
                 } else if let Some(window) = app.get_webview_window("main") {
                     foreground(app);
+                    #[cfg(target_os = "macos")]
+                    startup::reconnect(&window);
+                    #[cfg(not(target_os = "macos"))]
                     let _ = window.reload();
                 }
             }
@@ -836,6 +855,8 @@ fn main() {
         shortcuts::init(app.handle());
         setup_tray(app.handle())?;
         let home = launch::initial_home(app.handle());
+        #[cfg(target_os = "macos")]
+        app.manage(startup::Startup::new(home));
         let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(home.parse()?))
             .title("SOFT.Connect")
             .inner_size(1280.0, 820.0)
@@ -859,6 +880,15 @@ fn main() {
                 NewWindowResponse::Deny
             })
             .on_page_load(|view, payload| {
+                #[cfg(target_os = "macos")]
+                if trusted(payload.url()) {
+                    let startup = view.state::<startup::Startup>();
+                    if payload.event() == PageLoadEvent::Started {
+                        startup.loading();
+                    } else if payload.event() == PageLoadEvent::Finished {
+                        startup.document();
+                    }
+                }
                 if payload.event() == PageLoadEvent::Started {
                     if let Ok(mut s) = view.state::<Shell>().0.lock() {
                         s.leave_staff();
@@ -875,6 +905,11 @@ fn main() {
             .build()?;
         let win = window.clone();
         window.on_window_event(move |event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, WindowEvent::Focused(true)) {
+                let window = win.clone();
+                let _ = win.run_on_main_thread(move || startup::prompt_if_needed(&window));
+            }
             if matches!(event, WindowEvent::Destroyed) {
                 win.state::<downloads::Downloads>().clear();
             }
@@ -883,6 +918,8 @@ fn main() {
                 let _ = win.hide();
             }
         });
+        #[cfg(target_os = "macos")]
+        startup::watch(app.handle());
         Ok(())
     })
     .build(tauri::generate_context!())

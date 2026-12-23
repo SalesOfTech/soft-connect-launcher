@@ -19,6 +19,10 @@ on:
         description: Full current main commit SHA (required for package)
         type: string
         required: false
+      startup_probe:
+        description: Check anonymous hosted Connect startup in a real macOS WKWebView (CI only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -155,9 +159,39 @@ jobs:
           cargo test --locked --profile $cargoProfile --target $env:TARGET --manifest-path src-tauri/Cargo.toml
       - name: Unsigned debug build only
         if: inputs.mode == 'ci'
+        env:
+          STARTUP_PROBE: ${{ inputs.startup_probe }}
         run: |
           $env:RUSTUP_TOOLCHAIN = $env:RUST_VERSION
-          node "$env:RUNNER_TEMP/desktop-cli/node_modules/@tauri-apps/cli/tauri.js" build --ci --target $env:TARGET --debug --no-sign --no-bundle -- --locked
+          $options = if ($IsMacOS -and $env:STARTUP_PROBE -eq 'true') { @('--bundles', 'app') } else { @('--no-sign', '--no-bundle') }
+          node "$env:RUNNER_TEMP/desktop-cli/node_modules/@tauri-apps/cli/tauri.js" build --ci --target $env:TARGET --debug @options -- --locked
+      - name: Probe the anonymous hosted app in native macOS WKWebView
+        if: inputs.mode == 'ci' && inputs.startup_probe && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/$TARGET/debug/bundle/macos/SOFT.Connect.app"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$bundle/Contents/Info.plist")"
+          binary="$bundle/Contents/MacOS/$executable"
+          test -x "$binary"
+          log="$RUNNER_TEMP/connect-startup-probe.log"
+          CONNECT_STARTUP_PROBE=1 "$binary" > "$log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..45}; do
+            if grep -Fxq CONNECT_STARTUP_PROBE_READY "$log"; then
+              echo 'Hosted Connect sent an anonymous heartbeat from native WKWebView.'
+              exit 0
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo 'The launcher exited before the anonymous heartbeat.' >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          grep -E '^SOFT.Connect startup diagnostic: M-(START|LOAD|UI)$' "$log" || true
+          echo 'The hosted app did not report startup within 45 seconds.' >&2
+          exit 1
       - name: Package the desktop application without updater signatures
         if: inputs.mode == 'package'
         run: |

@@ -70,7 +70,7 @@ fn confirm(message: &str, _: &str, _: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn confirm(message: &str, later: &str, install: &str) -> bool {
+pub(super) fn confirm(message: &str, later: &str, install: &str) -> bool {
     use std::ffi::{c_char, CString};
     unsafe extern "C" {
         fn connect_offer_update(

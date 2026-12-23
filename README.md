@@ -15,6 +15,7 @@ The Windows and macOS shell loads the hosted SOFT.Connect interface in a system 
 - Saves files using a native dialog or a user-selected download folder. A transfer uses a short-lived handle and sequential chunks. The site cannot select a filesystem path or read files from the folder.
 - Accepts allowlisted `softconnect://` routes from the browser. The optional one-time identifier only matches a tab to the navigation and never signs anyone in.
 - Remembers which of the two Connect domains last reported an active staff session for this OS user, including after sign-out. Normal launches and launch at sign-in reuse that domain. A supported link takes priority on a cold start. A running window keeps its current domain. Only the domain choice is saved, with no account, path or credentials. Each domain keeps its own tabs and notification preferences.
+- On macOS, if the first navigation has not loaded a document within 15 seconds, Connect retries the chosen domain once. If the interface still has not reported its status after 35 seconds, the focused window offers a retry and one of three diagnostic codes (`M-START`, `M-LOAD`, `M-UI`). Existing profiles and preferences are preserved. The tray's Reconnect action also recovers an initial `about:blank` page.
 - Exposes the shell version and platform to approved Connect origins. Web features can check individual methods before enabling controls.
 - Checks update packages against the embedded verification key and the signed version. Only install updates distributed through Connect. Workflow artifacts are untrusted build outputs.
 - Keeps update checks and package downloads on the Connect domain used to sign in. Clients older than 0.1.6 on the European domain need a one-time installer update from notification settings in the browser.
@@ -35,6 +36,8 @@ The manual build workflow supports separate platform targets. Packaging requires
 If GitHub cannot allocate a macOS 15 Apple Silicon runner, select `macos-arm64-26` to run the same checks and package just that target on macOS 26. The default matrix still builds each architecture once.
 
 The workflow also opens temporary native windows in an interactive desktop session with one display. It checks the frame controls, a silent local banner and the click-through presentation pointers without signing in. To include the window checks in a local Cargo test run, set `CONNECT_NATIVE_WINDOW_TEST=1`. The test executable uses only bundled pages and has no access to the staff site.
+
+For startup diagnostics, run the manual workflow in `ci` mode with `startup_probe=true` and a macOS target. After the ordinary local tests, a separate debug application run opens the public login page through the real native webview. It succeeds only when the hosted SPA sends its anonymous status signal. No account is supplied to the runner, and raw navigation logs are discarded.
 
 ### Windows setup
 
