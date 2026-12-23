@@ -857,7 +857,11 @@ fn main() {
         let home = launch::initial_home(app.handle());
         #[cfg(target_os = "macos")]
         app.manage(startup::Startup::new(home));
-        let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(home.parse()?))
+        let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(home.parse()?));
+        // Keep WebView2's HTML5 file drop events available to the hosted composers.
+        #[cfg(target_os = "windows")]
+        let builder = builder.disable_drag_drop_handler();
+        let window = builder
             .title("SOFT.Connect")
             .inner_size(1280.0, 820.0)
             .min_inner_size(720.0, 500.0)
